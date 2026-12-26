@@ -119,16 +119,18 @@ also hides Audio on its Reading and Library screens.
 
 ### Quick light and Power
 
-Tap the upper-right corner by the battery, even when a book or comic hides
-the status bar. Use minus, plus or a preset to change brightness and warmth.
-Tap **Close**, the corner again or anywhere below the controls to resume
-reading. Settings also accepts rapid taps and sends the latest requested
-level once the previous write finishes.
+Tap the right third of the status bar, by the battery. On a book or comic
+page that hides the bar, tap the same strip along the top edge. A button the
+app shows there keeps its tap. Tap or drag a slider to set brightness or
+warmth, use minus and plus for fine steps, or the switch to turn the light
+off and back on at its last level. Tap the **Back** arrow or anywhere outside
+the panel to resume. Settings also accepts rapid taps and sends the latest
+requested level once the previous write finishes.
 
-A short Power press saves app state, shows the sleep screen and turns off
-the light. A second press restores the previous brightness and app. The RAM
-image keeps its wake lock, so the CPU and Wi-Fi can still use power and the
-automatic restart timer still runs. Kernel suspend remains unverified.
+A short Power press turns off the light and shows the sleep screen at once;
+apps save behind it. A second press restores the previous brightness and app.
+The RAM image keeps its wake lock, so the CPU and Wi-Fi can still use power
+and the automatic restart timer still runs. Kernel suspend remains unverified.
 
 ## The shim
 

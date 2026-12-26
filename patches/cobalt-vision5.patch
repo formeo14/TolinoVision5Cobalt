@@ -1470,7 +1470,7 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..d886f00 100644
+index 41744b0..709804b 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
 @@ -36,6 +36,7 @@
@@ -1599,7 +1599,17 @@ index 41744b0..d886f00 100644
          let mut pressed: Option<(kobo_ui::Rect, kobo_ui::DisplayMetrics, FeedbackKind)> = None;
          // A released control is restored with the application's answer when
          // that answer arrives promptly. If it does not, this deadline makes
-@@ -4496,7 +4535,9 @@ fn host_applications(
+@@ -4465,6 +4504,9 @@ fn host_applications(
+         let mut cover_sleep = CoverSleep::default();
+         let mut power = kobod::power::Power::default();
+         let mut power_button = kobod::power::Button::default();
++        // The light of a standalone reader that the power button has already
++        // darkened, while its applications save behind the sleeping picture.
++        let mut dimmed: Option<Dimmed<'_>> = None;
+         // Set to drop the rest of a gesture, through the finger lifting:
+         // one that woke the panel and was spent doing so, or one that was
+         // under way when a key put a different screen on the panel, whose
+@@ -4496,7 +4538,9 @@ fn host_applications(
                  "the sleep default was not noted for Settings: {error}"
              ));
          }
@@ -1610,10 +1620,56 @@ index 41744b0..d886f00 100644
              say(
                  match kernel.as_ref().map(kobo_hal::sleep::KernelSleep::family) {
                      Some(kobo_hal::sleep::Family::MediaTek) => "sleeping in place is on",
-@@ -5228,6 +5269,20 @@ fn host_applications(
+@@ -4553,6 +4597,29 @@ fn host_applications(
+             // the runtime is still serving the panel rather than merely that
+             // the process has not been reaped.
+             watchdog.beat();
++            // Pressed again, or refused, before the reader was at rest.
++            if power.state() == kobod::power::State::Awake {
++                if let Some(mut light) = dimmed.take() {
++                    light.back();
++                    wallpaper = desk::Clock::default();
++                    panel.asleep = false;
++                    panel.forget();
++                    status.refresh();
++                    repaint(
++                        &mut apps,
++                        front,
++                        display,
++                        whole_screen,
++                        &mut surface,
++                        &mut panel,
++                        &home,
++                        &mut status,
++                    )?;
++                    finger_down = !touch.1.is_quiet();
++                    swallow_gesture = finger_down;
++                    last_activity = now;
++                }
++            }
+             wallpaper.expire(now);
+             if let Some(radio) = bluetooth.as_ref().filter(|radio| radio.scan_expired(now)) {
+                 while_beating(watchdog, || radio.stop_scan());
+@@ -5227,7 +5294,35 @@ fn host_applications(
+                         .and_then(|open| open.due(navigation_millis))
                          .unwrap_or(BEAT_INTERVAL),
                  );
-             let received = events.recv_timeout(wait);
+-            let received = events.recv_timeout(wait);
++            let mut received = events.recv_timeout(wait);
++            // Behind the sleeping picture only the power button counts.
++            if dimmed.is_some()
++                && matches!(
++                    &received,
++                    Ok(Event::Touch(_)
++                        | Event::Key(_)
++                        | Event::Gpio(GpioEvent::Button {
++                            button: gpio::Button::Page193 | gpio::Button::Page194,
++                            ..
++                        }))
++                )
++            {
++                received = Err(RecvTimeoutError::Timeout);
++            }
 +            if matches!(
 +                &received,
 +                Ok(Event::Key(_) | Event::Gpio(GpioEvent::Button { pressed: true, .. }))
@@ -1631,16 +1687,91 @@ index 41744b0..d886f00 100644
              quiet = matches!(received, Err(RecvTimeoutError::Timeout));
              match received {
                  Ok(Event::Stopping(number)) => {
-@@ -5861,6 +5916,29 @@ fn host_applications(
+@@ -5715,21 +5810,54 @@ fn host_applications(
+                                     }
+                                 }
+                                 Some(kobod::power::ButtonAction::Sleep) => {
++                                    let mut conditions = power_conditions(
++                                        &apps,
++                                        touch,
++                                        kobo_hal::power_source::read(),
++                                        Asker::Owner,
++                                    );
++                                    // A thumb resting on the glass does not
++                                    // hold off a rest that ignores touches.
++                                    conditions.input_quiet |= standalone;
+                                     match begin_power(
+                                         &mut power,
+                                         &apps,
+                                         navigation_millis,
+                                         kobod::power::SleepReason::PowerButton,
+-                                        power_conditions(
+-                                            &apps,
+-                                            touch,
+-                                            kobo_hal::power_source::read(),
+-                                            Asker::Owner,
+-                                        ),
++                                        conditions,
+                                     ) {
+                                         Ok(effect) => {
+                                             cover_sleep.clear();
++                                            // With no reader to hand back to,
++                                            // nothing has to finish before the
++                                            // light goes off and the picture up.
++                                            if standalone {
++                                                let mut light = Dimmed::new(frontlight);
++                                                light.off();
++                                                dimmed = Some(light);
++                                            }
+                                             apply_power_effect(&mut apps, effect)?;
++                                            if standalone {
++                                                light_gesture = quick_light::Gesture::default();
++                                                lift_press(&mut pressed, &mut surface);
++                                                release_due = None;
++                                                scroll_drag = None;
++                                                holds.observe(
++                                                    TouchEvent::Cancel,
++                                                    since(gesture_started),
++                                                );
++                                                sweeper.dropped();
++                                                wash_pending = None;
++                                                wash_due = None;
++                                                wash_base = None;
++                                                washed_lines.clear();
++                                                wallpaper.draw(
++                                                    display,
++                                                    whole_screen,
++                                                    wifi.as_ref(),
++                                                );
++                                                panel.asleep = true;
++                                            }
+                                         }
+                                         Err(reason) => {
+                                             say(&format!("power handback deferred: {reason:?}"));
+@@ -5861,6 +5989,43 @@ fn host_applications(
                      };
                      let orientation = apps[index].orientation;
                      let landscape_turn = apps[index].landscape_turn;
 +                    // Before press feedback, word selection and page turns. Full-screen
-+                    // readers hide the band, but keep the same logical corner.
++                    // readers hide the band, but keep the strip it would have, except
++                    // where a button of their own reaches into it.
 +                    if let Some(light) = frontlight.filter(|_| standalone) {
-+                        if let Some(hit) =
-+                            light_gesture.touch(event, &apps[index], panel.quick.as_ref())
-+                        {
++                        let hit = light_gesture.touch(
++                            event,
++                            &apps[index],
++                            panel.quick.as_ref(),
++                            |x, y| {
++                                quick_light::claimed(
++                                    &apps[index],
++                                    apps[index].path == home,
++                                    &mut status,
++                                    appearance_of(display),
++                                    x,
++                                    y,
++                                )
++                            },
++                        );
++                        if let Some(hit) = hit {
 +                            if quick_light::Bar::update(
 +                                &mut panel.quick,
 +                                hit,
@@ -1661,7 +1792,16 @@ index 41744b0..d886f00 100644
                      // A held word being drawn out owns the finger from the
                      // moment it was washed until it lifts: nothing it passes
                      // over is pressed, and the lift is no tap.
-@@ -6474,6 +6552,11 @@ fn host_applications(
+@@ -6316,6 +6481,8 @@ fn host_applications(
+                     };
+                     match frame.message {
+                         Message::SuspendReady { generation, ready } => {
++                            // Too late to refuse once the reader is dark.
++                            let ready = ready || dimmed.is_some();
+                             if let Some(effect) = power.acknowledge(id, generation, ready) {
+                                 apply_power_effect(&mut apps, effect)?;
+                                 last_activity = Instant::now();
+@@ -6474,6 +6641,11 @@ fn host_applications(
                              apps[index].landscape_turn = turn;
                          }
                          Message::SetOrientation(orientation) => {
@@ -1673,7 +1813,7 @@ index 41744b0..d886f00 100644
                              apps[index].orientation = orientation;
                              redraw_field(&mut apps[index]);
                              apps[index].redrawn |= id != front;
-@@ -7659,10 +7742,10 @@ fn host_applications(
+@@ -7659,10 +7831,15 @@ fn host_applications(
                      ceiling = last_activity + limits.ceiling;
                      continue;
                  }
@@ -1683,14 +1823,29 @@ index 41744b0..d886f00 100644
 -                    {
 +                // With no stock reader to take over, even a machine without
 +                // kernel suspend must keep its session and rest in place.
-+                if let Some(effect) = power.poll(navigation_millis, conditions, standalone || stays) {
++                let decision = if dimmed.is_some() {
++                    power.rest(navigation_millis)
++                } else {
++                    power.poll(navigation_millis, conditions, standalone || stays)
++                };
++                if let Some(effect) = decision {
 +                    if let kobod::power::Effect::Enter { generation } = effect {
                          if !power.entered(generation) {
                              continue;
                          }
-@@ -7690,7 +7773,10 @@ fn host_applications(
+@@ -7682,15 +7859,18 @@ fn host_applications(
+                         // pressed the power button a moment after waking the
+                         // reader, while its radios were still coming back,
+                         // watched it restart instead of sleep.
+-                        let mut light = Dimmed::new(frontlight);
++                        let mut picture_up = dimmed.is_some();
++                        let mut light = dimmed.take().unwrap_or_else(|| Dimmed::new(frontlight));
+                         let mut cover_watch = CoverWatch {
+                             sensor: cover.as_mut(),
+                             last: None,
+                         };
                          let mut failures = 0;
-                         let mut picture_up = false;
+-                        let mut picture_up = false;
                          let mut clock = std::mem::take(&mut wallpaper);
 -                        let mut rest = if apps.iter().any(|app| app.shells.is_open()) {
 +                        // Keep the RAM test's wake lock. This kernel has no
@@ -1700,7 +1855,7 @@ index 41744b0..d886f00 100644
                              Some(None)
                          } else if free_to_sleep() {
                              None
-@@ -7719,6 +7805,9 @@ fn host_applications(
+@@ -7719,6 +7899,9 @@ fn host_applications(
                                  }
                                  picture_up = true;
                              }
@@ -1710,7 +1865,53 @@ index 41744b0..d886f00 100644
                              let slept = sleep_here(
                                  kernel,
                                  display,
-@@ -9343,6 +9432,7 @@ fn switch_to(
+@@ -7751,6 +7934,7 @@ fn host_applications(
+                             }
+                         };
+                         light.back();
++                        panel.asleep = false;
+                         let cover_moved = cover_watch.last;
+                         // Whether anything was pressed or touched while the
+                         // screen was coming back.
+@@ -7789,9 +7973,8 @@ fn host_applications(
+                             // is ignored until it lifts.
+                             let _ = display.finish_pending();
+                             blind = input_waiting(&events, &sender);
+-                            if !touch.1.is_quiet() {
+-                                swallow_gesture = true;
+-                            }
++                            finger_down = !touch.1.is_quiet();
++                            swallow_gesture = finger_down;
+                         }
+                         match slept_here {
+                             Slept::Woke(asleep, owner) => {
+@@ -8265,6 +8448,13 @@ impl<'a> Dimmed<'a> {
+     }
+ }
+
++impl Drop for Dimmed<'_> {
++    /// A session asked to stop before the reader was at rest.
++    fn drop(&mut self) {
++        self.back();
++    }
++}
++
+ /// Why this reader cannot sleep here as it stands, where no amount of
+ /// waiting changes it. Looked for before the sleeping picture goes up, so
+ /// such a reader is handed back as it was and not left lying awake behind
+@@ -8727,10 +8917,10 @@ fn rest_here(
+     wifi: Option<&kobo_hal::wifi::Wifi>,
+     free: Option<Duration>,
+ ) -> Rested {
++    light.off();
+     if !picture_up {
+         clock.draw(display, whole_screen, wifi);
+     }
+-    light.off();
+     trace("resting instead of asking the kernel to sleep");
+     let started = Instant::now();
+     let mut kept = Vec::new();
+@@ -9343,6 +9533,7 @@ fn switch_to(
      // done its work or been overtaken. If it was drawn, it is what the
      // surface holds, and the picture of the application under it was taken
      // when it was drawn over.
@@ -1718,7 +1919,7 @@ index 41744b0..d886f00 100644
      let covered = status.switcher.take().is_some_and(|open| open.drawn());
      if let Some(previous) = index_of(apps, front) {
          if !covered {
-@@ -10204,6 +10294,18 @@ fn start_application(
+@@ -10204,6 +10395,18 @@ fn start_application(
          identity_slot,
      } = launch;
      let mut command = application_command(&program, &child_socket, reader_offset_minutes());
@@ -1737,23 +1938,27 @@ index 41744b0..d886f00 100644
      // Settings shows the reader's Wi-Fi address, which an owner needs for
      // `--device` and for their router's client list. Applications cannot open
      // sockets, so the runtime looks it up for Settings and for nothing else:
-@@ -11749,6 +11851,7 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
+@@ -11749,6 +11952,10 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
  /// important the caller believes the frame to be.
  struct Painter {
      frames: FramePlanner,
 +    quick: Option<quick_light::Bar>,
++    /// The sleeping picture is up while applications finish saving. What they
++    /// draw meanwhile is painted once the reader wakes.
++    asleep: bool,
      /// Whether the next paint cleans what it repaints. See
      /// [`FramePlanner::plan_clean`].
      clean_next: bool,
-@@ -11759,6 +11862,7 @@ impl Painter {
+@@ -11759,6 +11966,8 @@ impl Painter {
          Self {
              frames: FramePlanner::new(width, height),
              clean_next: false,
 +            quick: None,
++            asleep: false,
          }
      }
 
-@@ -11769,6 +11873,7 @@ impl Painter {
+@@ -11769,6 +11978,7 @@ impl Painter {
      /// longer there, the next paint would only redraw what changed and leave
      /// the rest of the picture showing through.
      fn forget(&mut self) {
@@ -1761,10 +1966,13 @@ index 41744b0..d886f00 100644
          self.frames.invalidate();
      }
 
-@@ -11788,6 +11893,10 @@ impl Painter {
+@@ -11788,6 +11998,13 @@ impl Painter {
          whole_screen: Rect,
          surface: &Surface,
      ) -> Result<(), String> {
++        if self.asleep {
++            return Ok(());
++        }
 +        // Composite only while open. The usual planner sends DU or GL16
 +        // for the changed pixels and keeps the latest app surface intact.
 +        let composed = self.quick.as_ref().map(|bar| bar.over(surface));
@@ -1772,17 +1980,20 @@ index 41744b0..d886f00 100644
          let planned = if std::mem::take(&mut self.clean_next) {
              self.frames.plan_clean(surface)
          } else {
-@@ -11808,6 +11917,9 @@ impl Painter {
+@@ -11808,6 +12025,12 @@ impl Painter {
          surface: &Surface,
          damage: kobo_ui::Rect,
      ) -> Result<(), String> {
++        if self.asleep {
++            return Ok(());
++        }
 +        if self.quick.is_some() {
 +            return self.paint(display, whole_screen, surface);
 +        }
          let Some(transition) = self.frames.plan_damage(surface, damage, PanelWaveform::Du) else {
              return Ok(());
          };
-@@ -11878,13 +11990,28 @@ impl Painter {
+@@ -11878,13 +12101,28 @@ impl Painter {
              let y = usize::try_from(update.region.y).map_err(|_| out_of_surface())?;
              let width = usize::try_from(update.region.width).map_err(|_| out_of_surface())?;
              let height = usize::try_from(update.region.height).map_err(|_| out_of_surface())?;
@@ -1966,33 +2177,43 @@ index f29b4bc..4af865f 100644
      // black rectangle. Luminance uses perceptual channel weights rather than
 diff --git a/crates/kobod/src/device/quick_light.rs b/crates/kobod/src/device/quick_light.rs
 new file mode 100644
-index 0000000..3b6b01b
+index 0000000..8b7e53e
 --- /dev/null
 +++ b/crates/kobod/src/device/quick_light.rs
-@@ -0,0 +1,337 @@
-+//! The standalone reader's top-right shortcut, also on full-screen pages.
-+use super::{metrics_for, physical_feedback_rect, put_back, scheme_now, trace, Hosted};
+@@ -0,0 +1,349 @@
++//! The standalone reader's light panel, pulled from the status band.
++use super::{
++    chrome_for, metrics_for, physical_feedback_rect, put_back, scheme_now, shown_screen, trace,
++    visible, Hosted, StatusSource,
++};
 +use kobo_hal::frontlight::Frontlight;
 +use kobo_hal::touch::TouchEvent;
 +use kobo_policy::DeviceServices;
 +use kobo_ui::{
-+    ActionId, BandAlign, BandSlot, Cell, Chrome, Layout, Node, NodeId, Rect, Screen, Surface,
++    tone, ActionId, Appearance, Chrome, DisplayMetrics, LandscapeTurn, Layout, LayoutKind, NodeId,
++    Orientation, Rect, Scheme, Screen, Status, Surface,
 +};
++use levels::{Levels, BRIGHTNESS_ROW, WARMTH_ROW};
++use slider::{fill_round, Slider};
++use std::sync::atomic::{AtomicU8, Ordering};
 +
-+const CLOSE: ActionId = ActionId(9200);
-+const DIM: ActionId = ActionId(9201);
-+const BRIGHT: ActionId = ActionId(9202);
-+const OFF: ActionId = ActionId(9203);
-+const HALF: ActionId = ActionId(9204);
-+const COOLER: ActionId = ActionId(9205);
-+const WARMER: ActionId = ActionId(9206);
-+const COOL: ActionId = ActionId(9207);
-+const WARM: ActionId = ActionId(9208);
++mod levels;
++mod slider;
++
++/// What On returns to, kept while the panel is closed.
++static LAST_LIT: AtomicU8 = AtomicU8::new(40);
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) enum Control {
++    Brightness,
++    Warmth,
++}
 +
 +#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +pub(super) enum Hit {
 +    Open,
 +    Button(ActionId),
++    Slide(Control, u8),
 +    Ignore,
 +}
 +
@@ -2001,23 +2222,41 @@ index 0000000..3b6b01b
 +
 +impl Gesture {
 +    // Capture from contact through release so a dismissal never turns a page.
-+    pub(super) fn touch(&mut self, event: TouchEvent, app: &Hosted, bar: Option<&Bar>) -> Option<Hit> {
-+        let at = |x, y| {
-+            let physical = crate::device_metrics();
-+            let (x, y) = kobo_ui::logical_point_with_turn(
++    pub(super) fn touch(
++        &mut self,
++        event: TouchEvent,
++        app: &Hosted,
++        bar: Option<&Bar>,
++        mut claimed: impl FnMut(i32, i32) -> bool,
++    ) -> Option<Hit> {
++        let physical = crate::device_metrics();
++        let metrics = physical.oriented(app.orientation);
++        let logical = |x: u32, y: u32| {
++            Some(kobo_ui::logical_point_with_turn(
 +                app.orientation,
 +                app.landscape_turn,
 +                physical.width,
 +                physical.height,
 +                i32::try_from(x).ok()?,
 +                i32::try_from(y).ok()?,
-+            );
-+            let metrics = physical.oriented(app.orientation);
-+            hit(x, y, metrics.width, metrics.height, bar)
++            ))
++        };
++        let mut at = |x: u32, y: u32| {
++            let (x, y) = logical(x, y)?;
++            hit(x, y, &metrics, bar).filter(|hit| *hit != Hit::Open || !claimed(x, y))
 +        };
 +        match event {
 +            TouchEvent::Down { x, y } => self.0 = at(x, y),
-+            TouchEvent::Up { x, y } => return self.release(at(x, y), bar.is_some()),
++            TouchEvent::Up { x, y } => {
++                // A finger that set out on a slider may wander off the row.
++                let end = match (self.0, bar, logical(x, y)) {
++                    (Some(Hit::Slide(control, _)), Some(bar), Some((x, _))) => {
++                        bar.slide(control, x)
++                    }
++                    _ => at(x, y),
++                };
++                return self.release(end, bar.is_some());
++            }
 +            TouchEvent::Cancel | TouchEvent::Pinch { .. } => {
 +                return (self.0.take().is_some() || bar.is_some()).then_some(Hit::Ignore);
 +            }
@@ -2027,104 +2266,84 @@ index 0000000..3b6b01b
 +    }
 +
 +    fn release(&mut self, end: Option<Hit>, open: bool) -> Option<Hit> {
-+        match self.0.take() {
-+            Some(start) if Some(start) == end => Some(start),
-+            Some(_) => Some(Hit::Ignore),
-+            None => open.then_some(Hit::Ignore),
++        match (self.0.take(), end) {
++            (Some(Hit::Slide(from, _)), Some(Hit::Slide(to, level))) if from == to => {
++                Some(Hit::Slide(to, level))
++            }
++            (Some(start), end) if Some(start) == end => Some(start),
++            (Some(_), _) => Some(Hit::Ignore),
++            (None, _) => open.then_some(Hit::Ignore),
 +        }
 +    }
 +}
 +
-+fn hit(x: i32, y: i32, width: i32, height: i32, bar: Option<&Bar>) -> Option<Hit> {
-+    let unit = width.min(height) / 20;
-+    let corner = (width - 4 * unit..width).contains(&x) && (0..unit).contains(&y);
++/// The right third of the status band, and the same strip on a page without
++/// one. Never lower, where an application's own bar begins.
++fn hit(x: i32, y: i32, metrics: &DisplayMetrics, bar: Option<&Bar>) -> Option<Hit> {
 +    let Some(bar) = bar else {
-+        return corner.then_some(Hit::Open);
++        let strip = Rect {
++            x: metrics.width - metrics.width / 3,
++            y: 0,
++            width: metrics.width / 3,
++            height: metrics.status_band_height(),
++        };
++        return strip.contains(x, y).then_some(Hit::Open);
 +    };
-+    if corner || y >= bar.bottom {
-+        return Some(Hit::Button(CLOSE));
++    if y < bar.top || y >= bar.bottom {
++        return Some(Hit::Button(ActionId::BACK));
 +    }
-+    Some(bar.layout.hit_test(x, y).map_or(Hit::Ignore, Hit::Button))
++    if let Some(action) = bar.layout.hit_test(x, y) {
++        return Some(Hit::Button(action));
++    }
++    let slider = bar.sliders.iter().find(|slider| slider.area.contains(x, y));
++    Some(slider.map_or(Hit::Ignore, |slider| {
++        Hit::Slide(slider.control, slider.level(x))
++    }))
 +}
 +
-+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-+struct Levels {
-+    brightness: u8,
-+    warmth: Option<u8>,
++/// Whether the application in front has a control of its own at this point.
++pub(super) fn claimed(
++    app: &Hosted,
++    at_home: bool,
++    status: &mut StatusSource,
++    appearance: Appearance,
++    x: i32,
++    y: i32,
++) -> bool {
++    let Some(screen) = visible(app) else {
++        return false;
++    };
++    let chrome = chrome_for(&screen, at_home, status, appearance);
++    let screen = shown_screen(app, screen, &chrome);
++    let metrics = metrics_for(&screen).oriented(app.orientation);
++    control_at(&screen, &chrome, &metrics, x, y)
 +}
 +
-+impl Levels {
-+    fn target(mut self, action: ActionId) -> Self {
-+        let level = self.brightness;
-+        match action {
-+            DIM if level <= 10 => self.brightness = level.saturating_sub(1),
-+            DIM => self.brightness = (level - 1) / 5 * 5,
-+            BRIGHT if level < 10 => self.brightness = level + 1,
-+            BRIGHT => self.brightness = (level / 5 + 1).saturating_mul(5).min(100),
-+            OFF => self.brightness = 0,
-+            HALF => self.brightness = 50,
-+            _ => self.warmth = self.warmth.map(|v| match action {
-+                COOLER => v.saturating_sub(10),
-+                WARMER => v.saturating_add(10).min(100),
-+                COOL => 0,
-+                WARM => 100,
-+                _ => v,
-+            }),
-+        }
-+        self
-+    }
-+
-+    fn screen(self) -> Screen {
-+        let mut id = 0;
-+        let mut next = || {
-+            id += 1;
-+            NodeId(id)
-+        };
-+        // A band keeps at most three slots. Use one for the label and
-+        // one for a row of keys so the presets survive on narrow panels.
-+        let mut row = |label: String, buttons: &[(ActionId, &str)]| Node::Band {
-+            id: next(),
-+            align: BandAlign::Middle,
-+            slots: vec![
-+                BandSlot::fill(vec![Node::Text {
-+                    id: next(),
-+                    text: label,
-+                    links: Vec::new(),
-+                }]),
-+                BandSlot::fixed(
-+                    if buttons.len() == 1 { 190 } else { 520 },
-+                    vec![Node::Grid {
-+                        id: next(),
-+                        columns: u8::try_from(buttons.len()).unwrap_or(1),
-+                        square: false,
-+                        cells: buttons
-+                            .iter()
-+                            .map(|&(action, label)| Cell::new(action, label))
-+                            .collect(),
-+                    }],
-+                ),
-+            ],
-+        };
-+        let mut nodes = vec![
-+            row("Quick light".into(), &[(CLOSE, "Close")]),
-+            row(
-+                format!("Brightness {}%", self.brightness),
-+                &[(DIM, "−"), (BRIGHT, "+"), (OFF, "Off"), (HALF, "50%")],
-+            ),
-+        ];
-+        if let Some(warmth) = self.warmth {
-+            nodes.push(row(
-+                format!("Warmth {warmth}%"),
-+                &[(COOLER, "−"), (WARMER, "+"), (COOL, "0%"), (WARM, "100%")],
-+            ));
-+        }
-+        Screen::new(0, nodes)
-+    }
++// A reading page has no status band, so its own bar starts at the panel's top
++// edge. A picture or a link that merely reaches up there is no control.
++fn control_at(
++    screen: &Screen,
++    chrome: &Chrome,
++    metrics: &DisplayMetrics,
++    x: i32,
++    y: i32,
++) -> bool {
++    chrome.status.is_none()
++        && screen.layout_with(metrics, chrome).nodes.iter().any(|node| {
++            node.rect.contains(x, y)
++                && match node.kind {
++                    LayoutKind::InlineLink(_) | LayoutKind::QuietLink(_) => false,
++                    LayoutKind::Scrim { .. } => true,
++                    kind => kind.acts_on().is_some(),
++                }
++        })
 +}
 +
 +pub(super) struct Bar {
 +    levels: Levels,
 +    layout: Layout,
++    sliders: Vec<Slider>,
++    top: i32,
 +    bottom: i32,
 +    region: Rect,
 +    frame: Surface,
@@ -2138,39 +2357,110 @@ index 0000000..3b6b01b
 +        frame
 +    }
 +
++    fn slide(&self, control: Control, x: i32) -> Option<Hit> {
++        self.sliders
++            .iter()
++            .find(|slider| slider.control == control)
++            .map(|slider| Hit::Slide(control, slider.level(x)))
++    }
++
++    /// `band` leaves the page's own status band in sight above the panel.
 +    fn draw(
 +        levels: Levels,
-+        orientation: kobo_ui::Orientation,
-+        turn: kobo_ui::LandscapeTurn,
-+        appearance: kobo_ui::Appearance,
++        physical: &DisplayMetrics,
++        orientation: Orientation,
++        turn: LandscapeTurn,
++        appearance: Appearance,
++        band: bool,
 +    ) -> Option<Self> {
 +        let screen = levels.screen();
-+        let physical = metrics_for(&screen);
 +        let logical = physical.oriented(orientation);
-+        let chrome = Chrome::with_back(false).with_appearance(appearance).with_scheme(scheme_now());
++        let scheme = scheme_now();
++        let mut chrome = Chrome::with_back(true)
++            .with_appearance(appearance)
++            .with_scheme(scheme);
++        let mut top = 0;
++        if band {
++            chrome = chrome.with_status(Status::default());
++            top = logical.status_band_height();
++        }
 +        let layout = screen.layout_with(&logical, &chrome);
-+        // A wrapped label can end below the keys it sits beside.
 +        let bottom = layout
 +            .content
 +            .y
 +            .saturating_add(layout.flow_height)
-+            .saturating_add(16)
++            .saturating_add(logical.tenth_mm(30))
 +            .min(logical.height);
-+        let rect = Rect { x: 0, y: 0, width: logical.width, height: bottom };
-+        let region = physical_feedback_rect(rect, orientation, turn, &physical);
++        let slider = |id: NodeId, control: Control| {
++            layout
++                .nodes
++                .iter()
++                .find(|node| node.id == id && node.kind == LayoutKind::StepperValue)
++                .map(|node| Slider {
++                    control,
++                    area: node.rect,
++                    thumb: logical.tenth_mm(60).min(node.rect.height),
++                })
++        };
++        let sliders: Vec<Slider> = [
++            slider(BRIGHTNESS_ROW, Control::Brightness),
++            slider(WARMTH_ROW, Control::Warmth),
++        ]
++        .into_iter()
++        .flatten()
++        .collect();
++        let place = |rect: Rect| physical_feedback_rect(rect, orientation, turn, physical);
 +        let mut frame = Surface::new(
 +            usize::try_from(physical.width).ok()?,
 +            usize::try_from(physical.height).ok()?,
 +        );
 +        kobo_ui::render_oriented_with_turn(
-+            &screen, &physical, &chrome, &(), &mut frame, None, orientation, turn,
++            &screen,
++            physical,
++            &chrome,
++            &(),
++            &mut frame,
++            None,
++            orientation,
++            turn,
 +        );
-+        let line = Rect { y: bottom - 3, height: 3, ..rect };
-+        frame.fill_rect(
-+            physical_feedback_rect(line, orientation, turn, &physical),
-+            kobo_ui::tone::INK,
-+        );
-+        Some(Self { levels, layout, bottom, region, frame })
++        // The page is already reversed on a dark screen, and this is not.
++        let (ink, paper) = match scheme {
++            Scheme::Light => (tone::INK, tone::PAPER),
++            Scheme::Dark => (tone::PAPER, tone::INK),
++        };
++        for slider in &sliders {
++            let level = match slider.control {
++                Control::Brightness => levels.brightness,
++                Control::Warmth => levels.warmth.unwrap_or(0),
++            };
++            for (rect, solid) in slider.shapes(level, &logical) {
++                fill_round(&mut frame, place(rect), if solid { ink } else { paper });
++            }
++        }
++        let rule = logical.rule_thickness();
++        let edge = Rect {
++            x: 0,
++            y: bottom - rule,
++            width: logical.width,
++            height: rule,
++        };
++        frame.fill_rect(place(edge), ink);
++        let region = place(Rect {
++            x: 0,
++            y: top,
++            width: logical.width,
++            height: bottom - top,
++        });
++        Some(Self {
++            levels,
++            layout,
++            sliders,
++            top,
++            bottom,
++            region,
++            frame,
++        })
 +    }
 +
 +    pub(super) fn update(
@@ -2180,24 +2470,35 @@ index 0000000..3b6b01b
 +        light: &Frontlight,
 +        mapping: kobo_profile::Warmth,
 +        services: &mut DeviceServices,
-+        appearance: kobo_ui::Appearance,
++        appearance: Appearance,
 +    ) -> bool {
 +        let levels = match hit {
 +            Hit::Ignore => return false,
++            Hit::Button(ActionId::BACK) => return bar.take().is_some(),
 +            Hit::Open => {
-+                let Some(brightness) = light.percent() else { return false };
-+                Levels { brightness, warmth: light.warmth(mapping).ok().map(|v| v.percent) }
++                let Some(brightness) = light.percent() else {
++                    return false;
++                };
++                Levels {
++                    brightness: 0,
++                    last_lit: LAST_LIT.load(Ordering::Relaxed),
++                    warmth: light.warmth(mapping).ok().map(|v| v.percent),
++                }
++                .lit(brightness)
 +            }
-+            Hit::Button(CLOSE) => return bar.take().is_some(),
-+            Hit::Button(action) => {
-+                let Some(current) = bar.as_ref().map(|b| b.levels) else { return false };
-+                let target = current.target(action);
++            Hit::Button(_) | Hit::Slide(..) => {
++                let Some(current) = bar.as_ref().map(|b| b.levels) else {
++                    return false;
++                };
++                let target = current.target(hit);
 +                let result = if target.brightness != current.brightness {
 +                    light.set(target.brightness).map(|brightness| {
 +                        services.observe_frontlight(brightness);
-+                        Levels { brightness, ..current }
++                        current.lit(brightness)
 +                    })
-+                } else if let Some(percent) = target.warmth.filter(|_| target.warmth != current.warmth) {
++                } else if let Some(percent) =
++                    target.warmth.filter(|_| target.warmth != current.warmth)
++                {
 +                    light.set_warmth(mapping, percent).map(|v| Levels {
 +                        warmth: Some(v.percent),
 +                        ..current
@@ -2214,98 +2515,589 @@ index 0000000..3b6b01b
 +                }
 +            }
 +        };
-+        *bar = Self::draw(levels, app.orientation, app.landscape_turn, appearance);
++        LAST_LIT.store(levels.last_lit, Ordering::Relaxed);
++        *bar = Self::draw(
++            levels,
++            &metrics_for(&levels.screen()),
++            app.orientation,
++            app.landscape_turn,
++            appearance,
++            visible(app).is_some_and(|screen| !screen.reading),
++        );
 +        true
 +    }
 +}
 +
 +#[cfg(test)]
-+mod vision5_tests {
-+    use super::*;
++mod vision5_tests;
+diff --git a/crates/kobod/src/device/quick_light/levels.rs b/crates/kobod/src/device/quick_light/levels.rs
+new file mode 100644
+index 0000000..c420cf8
+--- /dev/null
++++ b/crates/kobod/src/device/quick_light/levels.rs
+@@ -0,0 +1,106 @@
++//! What the light panel shows, and what each of its controls makes of it.
++use super::{Control, Hit};
++use kobo_ui::{
++    ActionId, BandAlign, BandSlot, BarAction, ControlState, Node, NodeId, Screen, Space, TopBar,
++};
 +
-+    #[test]
-+    fn only_a_tap_entirely_in_the_corner_opens_the_bar() {
-+        for (w, h) in [(1264, 1680), (1680, 1264)] {
-+            let start = hit(w - 50, 20, w, h, None);
-+            assert_eq!(start, Some(Hit::Open));
-+            assert_eq!(hit(0, 20, w, h, None), None);
-+            assert_eq!(hit(w - 50, 100, w, h, None), None);
-+            assert_eq!(Gesture(start).release(start, false), start);
-+            assert_eq!(Gesture(start).release(None, false), Some(Hit::Ignore));
-+            assert_eq!(Gesture(None).release(start, false), None);
-+            assert_eq!(Gesture(None).release(None, true), Some(Hit::Ignore));
++pub(super) const POWER: ActionId = ActionId(9200);
++pub(super) const DIM: ActionId = ActionId(9201);
++pub(super) const BRIGHT: ActionId = ActionId(9202);
++pub(super) const COOLER: ActionId = ActionId(9203);
++pub(super) const WARMER: ActionId = ActionId(9204);
++
++pub(super) const BRIGHTNESS_ROW: NodeId = NodeId(9210);
++pub(super) const WARMTH_ROW: NodeId = NodeId(9211);
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) struct Levels {
++    pub(super) brightness: u8,
++    pub(super) last_lit: u8,
++    pub(super) warmth: Option<u8>,
++}
++
++impl Levels {
++    pub(super) fn lit(self, brightness: u8) -> Self {
++        Self {
++            brightness,
++            last_lit: if brightness == 0 { self.last_lit } else { brightness },
++            ..self
 +        }
 +    }
 +
-+    #[test]
-+    fn buttons_hit_in_both_orientations_and_the_page_stays_intact() {
-+        use kobo_ui::{Appearance, LandscapeTurn, Orientation};
-+        let levels = Levels { brightness: 30, warmth: Some(40) };
-+        for (orientation, turn) in [
-+            (Orientation::Portrait, LandscapeTurn::Clockwise),
-+            (Orientation::Landscape, LandscapeTurn::Clockwise),
-+            (Orientation::Landscape, LandscapeTurn::CounterClockwise),
-+        ] {
-+            let metrics = crate::device_metrics().oriented(orientation);
-+            let bar = Bar::draw(levels, orientation, turn, Appearance::Grey).expect("light bar");
-+            let at = |x, y| hit(x, y, metrics.width, metrics.height, Some(&bar));
-+            for action in [CLOSE, DIM, BRIGHT, OFF, HALF, COOLER, WARMER, COOL, WARM] {
-+                let r = bar.layout.rect_of_action(action).expect("button");
-+                assert_eq!(at(r.x + r.width / 2, r.y + r.height / 2), Some(Hit::Button(action)));
++    pub(super) fn target(self, hit: Hit) -> Self {
++        let level = self.brightness;
++        let warm = |change: fn(u8) -> u8| Self {
++            warmth: self.warmth.map(change),
++            ..self
++        };
++        match hit {
++            Hit::Button(POWER) => self.lit(if level == 0 { self.last_lit } else { 0 }),
++            Hit::Button(DIM) if level <= 10 => self.lit(level.saturating_sub(1)),
++            Hit::Button(DIM) => self.lit((level - 1) / 5 * 5),
++            Hit::Button(BRIGHT) if level < 10 => self.lit(level + 1),
++            Hit::Button(BRIGHT) => self.lit((level / 5 + 1).saturating_mul(5).min(100)),
++            Hit::Button(COOLER) => warm(|v| v.saturating_sub(10)),
++            Hit::Button(WARMER) => warm(|v| v.saturating_add(10).min(100)),
++            Hit::Slide(Control::Brightness, level) => self.lit(level),
++            Hit::Slide(Control::Warmth, level) => Self {
++                warmth: self.warmth.map(|_| level),
++                ..self
++            },
++            _ => self,
++        }
++    }
++
++    // Cobalt's own switch and stepper. The stepper's empty middle is where
++    // the slider is drawn, as tall as the keys at its ends.
++    pub(super) fn screen(self) -> Screen {
++        let stepper = |id: NodeId, level: u8, less: ActionId, more: ActionId| {
++            let state = |able: bool| {
++                if able {
++                    ControlState::Enabled
++                } else {
++                    ControlState::Disabled
++                }
++            };
++            Node::Stepper {
++                id,
++                label: String::new(),
++                less: BarAction::new(less, "Less"),
++                more: BarAction::new(more, "More"),
++                less_state: state(level > 0),
++                more_state: state(level < 100),
++                fill: None,
 +            }
-+            assert_eq!(at(1, bar.bottom), Some(Hit::Button(CLOSE)));
-+            assert_eq!(at(metrics.width - 1, 1), Some(Hit::Button(CLOSE)));
-+            let mut page = Surface::new(bar.frame.width, bar.frame.height);
-+            page.pixels.fill(127);
-+            let composed = bar.over(&page);
-+            assert_ne!(composed.pixels, page.pixels);
-+            assert!(page.pixels.iter().all(|&v| v == 127));
++        };
++        let mut nodes = vec![
++            Node::Toggle {
++                id: NodeId(2),
++                action: POWER,
++                label: format!("Brightness {}%", self.brightness),
++                summary: String::new(),
++                on: self.brightness > 0,
++                state: ControlState::Enabled,
++            },
++            stepper(BRIGHTNESS_ROW, self.brightness, DIM, BRIGHT),
++        ];
++        if let Some(warmth) = self.warmth {
++            nodes.push(Node::Spacer {
++                id: NodeId(3),
++                space: Space::Medium,
++            });
++            // A band shares the switch's left edge on a wide panel too.
++            nodes.push(Node::Band {
++                id: NodeId(4),
++                align: BandAlign::Middle,
++                slots: vec![BandSlot::natural(vec![Node::Text {
++                    id: NodeId(5),
++                    text: format!("Warmth {warmth}%"),
++                    links: Vec::new(),
++                }])],
++            });
++            nodes.push(stepper(WARMTH_ROW, warmth, COOLER, WARMER));
++        }
++        Screen::new(0, nodes).with_top_bar(TopBar::new(NodeId(1), "Light"))
++    }
++}
+diff --git a/crates/kobod/src/device/quick_light/slider.rs b/crates/kobod/src/device/quick_light/slider.rs
+new file mode 100644
+index 0000000..457d553
+--- /dev/null
++++ b/crates/kobod/src/device/quick_light/slider.rs
+@@ -0,0 +1,94 @@
++//! The light panel's sliders: where they are touched and how they are drawn.
++use super::Control;
++use kobo_ui::{DisplayMetrics, Rect, Surface};
++
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Slider {
++    pub(super) control: Control,
++    pub(super) area: Rect,
++    pub(super) thumb: i32,
++}
++
++impl Slider {
++    // The thumb stays inside the track, so its centre travels a little less.
++    const fn travel(self) -> (i32, i32) {
++        let length = self.area.width - self.thumb;
++        (self.area.x + self.thumb / 2, if length < 1 { 1 } else { length })
++    }
++
++    pub(super) fn level(self, x: i32) -> u8 {
++        let (start, length) = self.travel();
++        match ((x - start).clamp(0, length) * 100 + length / 2) / length {
++            ..=3 => 0,
++            97.. => 100,
++            percent => u8::try_from(percent).unwrap_or(100),
 +        }
 +    }
 +
-+    #[test]
-+    fn vision5_rows_keep_every_key_at_all_text_sizes() {
-+        use kobo_ui::{DisplayMetrics, Orientation, TextScale};
-+        for text_scale in TextScale::STEPS {
-+            let panel = DisplayMetrics::for_panel(1264, 1680, 300, text_scale);
-+            for orientation in [Orientation::Portrait, Orientation::Landscape] {
-+                let metrics = panel.oriented(orientation);
-+                for warmth in [None, Some(100)] {
-+                    let screen = Levels { brightness: 100, warmth }.screen();
-+                    let layout = screen.layout_with(&metrics, &Chrome::with_back(false));
-+                    let bottom = layout.content.y + layout.flow_height;
-+                    assert!(bottom + 16 < metrics.height);
-+                    let mut actions = vec![CLOSE, DIM, BRIGHT, OFF, HALF];
-+                    if warmth.is_some() {
-+                        actions.extend([COOLER, WARMER, COOL, WARM]);
++    pub(super) fn position(self, level: u8) -> i32 {
++        let (start, length) = self.travel();
++        start + length * i32::from(level) / 100
++    }
++
++    /// The shapes from back to front, true for ink and false for paper.
++    pub(super) fn shapes(self, level: u8, metrics: &DisplayMetrics) -> [(Rect, bool); 5] {
++        let border = metrics.button_border();
++        let height = metrics.tenth_mm(24);
++        let middle = self.area.y + self.area.height / 2;
++        let at = self.position(level);
++        let track = Rect {
++            y: middle - height / 2,
++            height,
++            ..self.area
++        };
++        let thumb = Rect {
++            x: at - self.thumb / 2,
++            y: middle - self.thumb / 2,
++            width: self.thumb,
++            height: self.thumb,
++        };
++        let filled = Rect {
++            width: at - track.x,
++            ..track
++        };
++        [
++            (track, true),
++            (inset(track, border), false),
++            (filled, true),
++            (thumb, true),
++            (inset(thumb, border * 2), false),
++        ]
++    }
++}
++
++const fn inset(rect: Rect, by: i32) -> Rect {
++    Rect {
++        x: rect.x + by,
++        y: rect.y + by,
++        width: rect.width - by * 2,
++        height: rect.height - by * 2,
++    }
++}
++
++/// Fills a rectangle whose shorter sides are half circles, on whole pixels
++/// by the same arithmetic as Cobalt's own rounded controls.
++pub(super) fn fill_round(surface: &mut Surface, rect: Rect, value: u8) {
++    let radius = rect.width.min(rect.height) / 2;
++    for row in 0..rect.height {
++        let edge = row.min(rect.height - 1 - row);
++        let cut = if edge < radius {
++            let reach = radius * 2;
++            let rise = reach - edge * 2 - 1;
++            radius - ((reach * reach - rise * rise).max(0).isqrt() + 1) / 2
++        } else {
++            0
++        };
++        let span = Rect {
++            x: rect.x + cut,
++            y: rect.y + row,
++            width: rect.width - cut * 2,
++            height: 1,
++        };
++        surface.fill_rect(span, value);
++    }
++}
+diff --git a/crates/kobod/src/device/quick_light/vision5_tests.rs b/crates/kobod/src/device/quick_light/vision5_tests.rs
+new file mode 100644
+index 0000000..9598db6
+--- /dev/null
++++ b/crates/kobod/src/device/quick_light/vision5_tests.rs
+@@ -0,0 +1,266 @@
++use super::levels::{BRIGHT, COOLER, DIM, POWER, WARMER};
++use super::*;
++use kobo_ui::{Node, TextScale, TopBar};
++
++const HELD: [(Orientation, LandscapeTurn); 3] = [
++    (Orientation::Portrait, LandscapeTurn::Clockwise),
++    (Orientation::Landscape, LandscapeTurn::Clockwise),
++    (Orientation::Landscape, LandscapeTurn::CounterClockwise),
++];
++
++fn panel(text_scale: TextScale) -> DisplayMetrics {
++    DisplayMetrics::for_panel(1264, 1680, 300, text_scale)
++}
++
++fn levels(brightness: u8, warmth: Option<u8>) -> Levels {
++    Levels {
++        brightness: 0,
++        last_lit: 40,
++        warmth,
++    }
++    .lit(brightness)
++}
++
++fn middle(rect: Rect) -> (i32, i32) {
++    (rect.x + rect.width / 2, rect.y + rect.height / 2)
++}
++
++#[test]
++fn only_the_right_of_the_status_band_opens_the_panel() {
++    for scale in TextScale::STEPS {
++        for (orientation, _) in HELD {
++            let metrics = panel(scale).oriented(orientation);
++            let (w, band) = (metrics.width, metrics.status_band_height());
++            let at = |x, y| hit(x, y, &metrics, None);
++            assert_eq!(at(w - 1, 0), Some(Hit::Open));
++            assert_eq!(at(w - w / 3, band - 1), Some(Hit::Open));
++            assert_eq!(at(w - 1, band), None);
++            assert_eq!(at(w - w / 3 - 1, 0), None);
++            assert_eq!(at(w, 0), None);
++        }
++    }
++}
++
++#[test]
++fn a_page_keeps_the_controls_it_has_in_the_strip() {
++    let action = ActionId(7);
++    let nodes = vec![Node::Text {
++        id: NodeId(3),
++        text: "Page".into(),
++        links: Vec::new(),
++    }];
++    for scale in TextScale::STEPS {
++        for (orientation, _) in HELD {
++            let metrics = panel(scale).oriented(orientation);
++            let mut page = Screen::new(0, nodes.clone());
++            page.reading = true;
++            let chrome = Chrome::for_screen(&page, false, Some(Status::default()));
++            assert!(!control_at(&page, &chrome, &metrics, metrics.width - 60, 5));
++
++            let barred = page
++                .with_top_bar(TopBar::new(NodeId(1), "Book").action(action, "Reading"));
++            let button = barred
++                .layout_with(&metrics, &chrome)
++                .rect_of_action(action)
++                .expect("the page's own button");
++            let (x, _) = middle(button);
++            let y = button.y.max(0) + 1;
++            assert_eq!(hit(x, y, &metrics, None), Some(Hit::Open));
++            assert!(control_at(&barred, &chrome, &metrics, x, y));
++            assert!(!control_at(&barred, &chrome, &metrics, metrics.width - 2, y));
++
++            let mut listed = barred;
++            listed.reading = false;
++            let chrome = Chrome::for_screen(&listed, false, Some(Status::default()));
++            let button = listed
++                .layout_with(&metrics, &chrome)
++                .rect_of_action(action)
++                .expect("the list's own button");
++            assert!(button.y >= metrics.status_band_height());
++            assert!(!control_at(&listed, &chrome, &metrics, x, 1));
++        }
++    }
++}
++
++#[test]
++fn a_gesture_counts_only_where_it_began() {
++    let open = Some(Hit::Open);
++    assert_eq!(Gesture(open).release(open, false), open);
++    assert_eq!(Gesture(open).release(None, false), Some(Hit::Ignore));
++    assert_eq!(Gesture(None).release(open, false), None);
++    assert_eq!(Gesture(None).release(None, true), Some(Hit::Ignore));
++    let slide = |control, level| Some(Hit::Slide(control, level));
++    assert_eq!(
++        Gesture(slide(Control::Warmth, 10)).release(slide(Control::Warmth, 70), true),
++        slide(Control::Warmth, 70)
++    );
++    assert_eq!(
++        Gesture(slide(Control::Warmth, 10)).release(slide(Control::Brightness, 10), true),
++        Some(Hit::Ignore)
++    );
++}
++
++#[test]
++fn every_control_answers_at_all_text_sizes_and_both_ways_up() {
++    for scale in TextScale::STEPS {
++        let physical = panel(scale);
++        for (orientation, turn) in HELD {
++            let metrics = physical.oriented(orientation);
++            for (warmth, band) in [(None, true), (Some(50), true), (Some(50), false)] {
++                let bar = Bar::draw(
++                    levels(50, warmth),
++                    &physical,
++                    orientation,
++                    turn,
++                    Appearance::Grey,
++                    band,
++                )
++                .expect("light panel");
++                let at = |x, y| hit(x, y, &metrics, Some(&bar));
++                let back = Some(Hit::Button(ActionId::BACK));
++                assert!(bar.bottom < metrics.height);
++                assert_eq!(at(1, bar.bottom), back);
++                assert_eq!(at(metrics.width - 1, metrics.height - 1), back);
++                assert_eq!(bar.top > 0, band);
++                if band {
++                    assert_eq!(at(metrics.width - 1, 0), back);
++                }
++
++                let mut actions = vec![ActionId::BACK, POWER, DIM, BRIGHT];
++                let mut controls = vec![Control::Brightness];
++                if warmth.is_some() {
++                    actions.extend([COOLER, WARMER]);
++                    controls.push(Control::Warmth);
++                }
++                for action in actions {
++                    let r = bar.layout.rect_of_action(action).expect("light control");
++                    assert!(r.x >= 0 && r.x + r.width <= metrics.width);
++                    assert!(r.y >= bar.top && r.y + r.height <= bar.bottom);
++                    assert!(r.width.min(r.height) >= metrics.touch_target_minimum());
++                    let (x, y) = middle(r);
++                    assert_eq!(at(x, y), Some(Hit::Button(action)));
++                }
++
++                assert_eq!(bar.sliders.len(), controls.len());
++                for (slider, control) in bar.sliders.iter().zip(controls) {
++                    let r = slider.area;
++                    let (x, y) = middle(r);
++                    assert!(r.height >= metrics.touch_target_minimum());
++                    assert!(r.width > metrics.width / 2);
++                    for y in [r.y, y, r.y + r.height - 1] {
++                        assert_eq!(at(r.x, y), Some(Hit::Slide(control, 0)));
++                        assert_eq!(at(x, y), Some(Hit::Slide(control, 50)));
++                        let right = r.x + r.width - 1;
++                        assert_eq!(at(right, y), Some(Hit::Slide(control, 100)));
 +                    }
-+                    for action in actions {
-+                        let r = layout.rect_of_action(action).expect("missing light control");
-+                        assert!(r.x >= 0 && r.x + r.width <= metrics.width);
-+                        assert!(r.y >= 0 && r.y + r.height <= bottom);
-+                        assert!(r.width >= metrics.touch_target_minimum());
-+                        assert!(r.height >= metrics.touch_target_minimum());
-+                        assert_eq!(layout.hit_test(r.x + r.width / 2, r.y + r.height / 2), Some(action));
-+                    }
++                    assert_eq!(bar.slide(control, -50), Some(Hit::Slide(control, 0)));
++
++                    let shown = |level| {
++                        let dot = Rect {
++                            x: slider.position(level),
++                            y,
++                            width: 1,
++                            height: 1,
++                        };
++                        let dot = physical_feedback_rect(dot, orientation, turn, &physical);
++                        assert_eq!(
++                            kobo_ui::logical_point_with_turn(
++                                orientation,
++                                turn,
++                                physical.width,
++                                physical.height,
++                                dot.x,
++                                dot.y,
++                            ),
++                            (slider.position(level), y)
++                        );
++                        let row = usize::try_from(dot.y).unwrap() * bar.frame.width;
++                        bar.frame.pixels[row + usize::try_from(dot.x).unwrap()]
++                    };
++                    assert_eq!(shown(25), tone::INK);
++                    assert_eq!(shown(50), tone::PAPER);
++                    assert_eq!(shown(75), tone::PAPER);
 +                }
 +            }
 +        }
 +    }
++}
 +
-+    #[test]
-+    fn levels_stop_at_the_ends_and_do_not_move_each_other() {
-+        let off = Levels { brightness: 0, warmth: Some(0) };
-+        assert_eq!(off.target(DIM).target(COOLER), off);
-+        assert_eq!(off.target(BRIGHT).brightness, 1);
-+        assert_eq!(off.target(HALF).target(DIM).brightness, 45);
-+        assert_eq!(off.target(HALF).target(BRIGHT).brightness, 55);
-+        assert_eq!(off.target(HALF).target(OFF), off);
-+        assert_eq!(off.target(WARMER).warmth, Some(10));
-+        assert_eq!(off.target(WARM).target(COOLER).warmth, Some(90));
-+        assert_eq!(off.target(WARM).target(WARMER).target(COOL), off);
-+        let full = Levels { brightness: 100, warmth: None };
-+        assert_eq!(full.target(BRIGHT).target(WARM), full);
++#[test]
++fn the_page_and_its_status_band_stay_intact() {
++    let physical = panel(TextScale::Default);
++    let bar = Bar::draw(
++        levels(30, Some(40)),
++        &physical,
++        Orientation::Portrait,
++        LandscapeTurn::Clockwise,
++        Appearance::Grey,
++        true,
++    )
++    .expect("light panel");
++    let mut page = Surface::new(bar.frame.width, bar.frame.height);
++    page.pixels.fill(127);
++    let composed = bar.over(&page);
++    let row = |y| usize::try_from(y).unwrap() * page.width;
++    assert!(composed.pixels[..row(bar.top)].iter().all(|&v| v == 127));
++    let shown = row(bar.top)..row(bar.bottom);
++    assert_eq!(composed.pixels[shown.clone()], bar.frame.pixels[shown]);
++    assert!(composed.pixels[row(bar.bottom)..].iter().all(|&v| v == 127));
++    assert!(page.pixels.iter().all(|&v| v == 127));
++}
++
++#[test]
++fn a_slider_snaps_at_its_ends_and_is_drawn_inside_its_row() {
++    let slider = Slider {
++        control: Control::Brightness,
++        area: Rect {
++            x: 100,
++            y: 0,
++            width: 1060,
++            height: 125,
++        },
++        thumb: 60,
++    };
++    for (x, level) in [(0, 0), (164, 0), (165, 4), (630, 50), (1090, 96), (1095, 100)] {
++        assert_eq!(slider.level(x), level, "{x}");
 +    }
++    for level in 4..=96 {
++        assert_eq!(slider.level(slider.position(level)), level);
++    }
++    let metrics = panel(TextScale::Default);
++    for level in [0, 50, 100] {
++        for (r, _) in slider.shapes(level, &metrics) {
++            assert!(r.x >= 100 && r.x + r.width <= 1160);
++            assert!(r.y >= 0 && r.y + r.height <= 125);
++        }
++    }
++}
++
++#[test]
++fn off_and_on_return_to_the_last_light() {
++    let power = Hit::Button(POWER);
++    assert_eq!(levels(0, None).target(power).brightness, 40);
++    assert_eq!(levels(65, None).target(power).brightness, 0);
++    assert_eq!(levels(65, None).target(power).target(power).brightness, 65);
++    let slid = levels(65, None).target(Hit::Slide(Control::Brightness, 0));
++    assert_eq!(slid.brightness, 0);
++    assert_eq!(slid.target(power).brightness, 65);
++}
++
++#[test]
++fn levels_stop_at_the_ends_and_do_not_move_each_other() {
++    let press = |levels: Levels, action| levels.target(Hit::Button(action));
++    let off = levels(0, Some(0));
++    assert_eq!(press(press(off, DIM), COOLER), off);
++    assert_eq!(press(off, BRIGHT).brightness, 1);
++    assert_eq!(press(levels(50, None), DIM).brightness, 45);
++    assert_eq!(press(levels(50, None), BRIGHT).brightness, 55);
++    assert_eq!(press(off, WARMER), levels(0, Some(10)));
++    let warm = off.target(Hit::Slide(Control::Warmth, 100));
++    assert_eq!(warm, levels(0, Some(100)));
++    assert_eq!(press(warm, WARMER), warm);
++    assert_eq!(press(warm, COOLER).warmth, Some(90));
++    let full = levels(100, None);
++    assert_eq!(press(full, BRIGHT), full);
++    assert_eq!(full.target(Hit::Slide(Control::Warmth, 30)), full);
++}
+diff --git a/crates/kobod/src/power.rs b/crates/kobod/src/power.rs
+index e247b6a..178e39b 100644
+--- a/crates/kobod/src/power.rs
++++ b/crates/kobod/src/power.rs
+@@ -207,6 +207,21 @@ impl Power {
+         }
+     }
+
++    /// Rests behind a sleeping picture that is already up, on a host with no
++    /// reader to hand back to. Saves are waited for until the deadline, and
++    /// then no longer: resting ends no program, so a late one still saves.
++    /// Tasks and the panel, which go on as they were, are not waited for.
++    pub fn rest(&mut self, now: u64) -> Option<Effect> {
++        if self.state != State::Preparing || (!self.waiting.is_empty() && now < self.deadline) {
++            return None;
++        }
++        self.waiting.clear();
++        self.state = State::Ready;
++        Some(Effect::Enter {
++            generation: self.generation,
++        })
++    }
++
+     /// Check again immediately before entering the backend. A wake or abort
+     /// during preparation invalidates its outstanding entry decision.
+     pub fn entered(&mut self, generation: u64) -> bool {
+diff --git a/crates/kobod/src/device/sleep_tests.rs b/crates/kobod/src/device/sleep_tests.rs
+index 89b85ec..54cc791 100644
+--- a/crates/kobod/src/device/sleep_tests.rs
++++ b/crates/kobod/src/device/sleep_tests.rs
+@@ -228,3 +228,54 @@ fn reopening_during_a_save_cancels_entry_before_the_wallpaper() {
+     assert_eq!(power.state(), State::Awake);
+     assert_eq!(cover.ready(now + super::STATUS_POLL), None);
+ }
++
++#[test]
++fn vision5_power_rests_behind_the_picture_once_everything_is_saved() {
++    use kobod::power::{
++        Conditions, Effect, Power, Refusal, SleepReason, State, WakeReason, PREPARE_TIMEOUT_MILLIS,
++    };
++
++    let busy = Conditions {
++        charging: false,
++        usb_attached: false,
++        terminal_open: false,
++        keep_awake_until: 0,
++        input_quiet: true,
++        tasks_idle: false,
++        panel_idle: false,
++    };
++    let mut power = Power::default();
++    assert_eq!(power.rest(0), None);
++    let begun = power.begin(&[7, 9], 10, SleepReason::PowerButton, busy);
++    assert_eq!(begun, Ok(Effect::Prepare { generation: 1 }));
++    assert_eq!(power.rest(11), None);
++    assert_eq!(power.acknowledge(7, 1, true), None);
++    assert_eq!(power.rest(12), None);
++    assert_eq!(power.acknowledge(9, 1, true), None);
++    // Tasks and the panel are still busy, which only a handback waits for.
++    assert_eq!(power.poll(13, busy, true), None);
++    assert_eq!(power.rest(13), Some(Effect::Enter { generation: 1 }));
++    assert!(power.entered(1));
++    assert_eq!(power.state(), State::Suspended);
++    assert!(power.wake(WakeReason::PowerButton).is_some());
++    assert_eq!(power.rest(14), None);
++
++    // An application that never answers cannot keep a dark reader awake.
++    let begun = power.begin(&[7], 20, SleepReason::PowerButton, busy);
++    assert_eq!(begun, Ok(Effect::Prepare { generation: 2 }));
++    assert_eq!(power.rest(19 + PREPARE_TIMEOUT_MILLIS), None);
++    assert_eq!(
++        power.rest(20 + PREPARE_TIMEOUT_MILLIS),
++        Some(Effect::Enter { generation: 2 })
++    );
++    assert!(power.entered(2));
++
++    // Pressed again while it is still saving, it wakes and stays awake.
++    assert!(power.wake(WakeReason::PowerButton).is_some());
++    let begun = power.begin(&[7], 30, SleepReason::PowerButton, busy);
++    assert_eq!(begun, Ok(Effect::Prepare { generation: 3 }));
++    assert!(power.wake(WakeReason::PowerButton).is_some());
++    assert_eq!(power.acknowledge(7, 3, true), None);
++    assert_eq!(power.rest(40 + PREPARE_TIMEOUT_MILLIS), None);
++    assert_ne!(power.last_refusal(), Some(Refusal::Deadline));
 +}
 diff --git a/examples/books/src/stats.rs b/examples/books/src/stats.rs
 index 454eee5..7e2244f 100644

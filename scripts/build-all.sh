@@ -308,7 +308,7 @@ step_sums() {
 	say "checksums"
 	(
 		cd "$OUT"
-		sha256sum epdc_test mxcfb_shim.so busybox wpa_supplicant wpa_cli cobalt-vision5-armv7.tar.gz \
+		sha256sum epdc_test mtp_daemon mxcfb_shim.so busybox wpa_supplicant wpa_cli cobalt-vision5-armv7.tar.gz \
 			vision5-boot-initramfs.cpio.gz vision5-ramtest-initramfs.cpio.gz \
 			vision5-system-payload.tar.gz make-ram-image.py mkcpio.py | tee SHA256SUMS
 	)

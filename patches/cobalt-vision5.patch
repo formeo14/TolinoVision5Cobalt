@@ -1470,18 +1470,32 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..f1e7e61 100644
+index 41744b0..c40ae76 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
-@@ -36,6 +36,7 @@
-
+@@ -35,7 +35,10 @@
+ //! spread across returns.
+ 
  mod desk;
++mod light_memory;
  mod pairing;
++mod power_off;
 +mod quick_light;
  use crate::blackbox::{self, say, trace};
  use kobo_frame_plan::{FramePlanner, FrameRegion, FrameTransition, PanelWaveform};
  use kobo_hal::display::{DisplaySession, OWNER_UNLOCK_PHRASE};
-@@ -1659,8 +1660,16 @@ pub fn present(
+@@ -337,6 +340,10 @@ struct FrontlightGuard(Option<kobo_hal::frontlight::Frontlight>);
+ 
+ impl Drop for FrontlightGuard {
+     fn drop(&mut self) {
++        // The light stays off under the screen a reader is switched off on.
++        if power_off::CHOSEN.load(AtomicOrdering::Acquire) {
++            return;
++        }
+         if let Some(light) = &self.0 {
+             if let Err(error) = light.restore() {
+                 trace(&format!("frontlight not restored: {error}"));
+@@ -1659,8 +1666,16 @@ pub fn present(
      }
  
      // Everything that can fail happens before the reader is stopped.
@@ -1500,7 +1514,7 @@ index 41744b0..f1e7e61 100644
      // Taken now, while the menu that started this session is known to work,
      // so the end of the session can undo its own interruption of NickelMenu
      // and nothing else. See `kobo_hal::nickel_menu::Witness`.
-@@ -1675,9 +1684,11 @@ pub fn present(
+@@ -1675,9 +1690,11 @@ pub fn present(
      state_builder
          .create(&state)
          .map_err(|error| format!("create private reader session: {error}"))?;
@@ -1515,7 +1529,17 @@ index 41744b0..f1e7e61 100644
  
      // Recorded and guarded before the display is opened, because opening it
      // is the first step that can wedge the panel: from here on a crash or a
-@@ -1770,7 +1781,10 @@ pub fn present(
+@@ -1734,6 +1751,9 @@ pub fn present(
+                 .save_profile_recovery(&state)
+                 .map_err(|error| format!("save original front light before takeover: {error}"))?;
+         }
++        if kobo_hal::standalone() {
++            light_memory::restore(light, profile.warmth);
++        }
+     }
+     drop(plain_light);
+ 
+@@ -1770,7 +1790,10 @@ pub fn present(
  
      // Without this the device reboots itself partway through the session, so a
      // refusal here is fatal and the reader is left running.
@@ -1527,7 +1551,7 @@ index 41744b0..f1e7e61 100644
          .map_err(|error| format!("suspend the freeze watchdog: {error}"))?;
  
      // The SoC's own counter gets the same treatment, and for the same span. It
-@@ -1788,12 +1802,14 @@ pub fn present(
+@@ -1788,12 +1811,14 @@ pub fn present(
          .map_err(|error| format!("slacken the hardware watchdog: {error}"))?;
  
      // The point of no return.
@@ -1548,7 +1572,28 @@ index 41744b0..f1e7e61 100644
      // The firmware goes on reporting hardware events to the reader that was
      // just stopped. Read and dropped from here until it is started again.
      let status_drain = kobo_hal::reader::StatusDrain::start();
-@@ -2133,6 +2149,25 @@ pub fn present(
+@@ -2042,6 +2067,20 @@ pub fn present(
+     // still up through that would be left holding routes for an interface
+     // that is about to go, and a daemon nobody is watching.
+     tailscale.finish();
++    // Switched off by the owner. The radios are not handed back, because the
++    // shutdown stops their programs itself, and nothing draws over the screen
++    // that says so.
++    if power_off::CHOSEN.load(AtomicOrdering::Acquire) {
++        let _ignored = touch.release();
++        drop(touch);
++        drop(display);
++        watchdog.disarm();
++        drop(teardown);
++        let _ignored = fs::remove_dir_all(&state);
++        let summary = outcome.unwrap_or_else(|error| format!("application ended: {error}"));
++        return power_off::start()
++            .map(|()| format!("{summary}; typeface {typeface}; the reader is powering off"));
++    }
+     // A session closed within seconds of opening can still be inside the
+     // recovery's settle window, so this may wait. It waits beating, and it has
+     // to: the radio cannot be handed back while it is still being restored.
+@@ -2133,6 +2172,25 @@ pub fn present(
              }
          };
      }
@@ -1574,7 +1619,7 @@ index 41744b0..f1e7e61 100644
      let rebooting = reboot_reason.is_some();
      let mut announced = false;
      if rebooting {
-@@ -4041,6 +4076,8 @@ impl AppLaunch {
+@@ -4041,6 +4099,8 @@ impl AppLaunch {
              #[cfg(unix)]
              fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666))
                  .map_err(|error| format!("make sandbox socket connectable: {error}"))?;
@@ -1583,15 +1628,15 @@ index 41744b0..f1e7e61 100644
              let sandbox = kobo_abi::sandbox::Sandbox::new(&root, identity_slot)
                  .map_err(|error| format!("prepare application sandbox: {error}"))?;
              Ok(Self {
-@@ -4383,6 +4420,7 @@ fn host_applications(
+@@ -4383,6 +4443,7 @@ fn host_applications(
      keep_the_cable_link();
      watch_for_developer(&sender);
-
+ 
 +    let standalone = kobo_hal::standalone();
      let kernel = kobo_hal::sleep::KernelSleep::open();
      let proven = matches!(
          kernel.as_ref().map(kobo_hal::sleep::KernelSleep::family),
-@@ -4431,6 +4469,7 @@ fn host_applications(
+@@ -4431,6 +4492,7 @@ fn host_applications(
          // drawn against. Both, because the mark is undone by drawing it again
          // and that is only exact if nothing about it is recomputed.
          let mut scroll_drag = None;
@@ -1599,7 +1644,7 @@ index 41744b0..f1e7e61 100644
          let mut pressed: Option<(kobo_ui::Rect, kobo_ui::DisplayMetrics, FeedbackKind)> = None;
          // A released control is restored with the application's answer when
          // that answer arrives promptly. If it does not, this deadline makes
-@@ -4465,6 +4504,9 @@ fn host_applications(
+@@ -4465,6 +4527,9 @@ fn host_applications(
          let mut cover_sleep = CoverSleep::default();
          let mut power = kobod::power::Power::default();
          let mut power_button = kobod::power::Button::default();
@@ -1609,7 +1654,7 @@ index 41744b0..f1e7e61 100644
          // Set to drop the rest of a gesture, through the finger lifting:
          // one that woke the panel and was spent doing so, or one that was
          // under way when a key put a different screen on the panel, whose
-@@ -4496,7 +4538,9 @@ fn host_applications(
+@@ -4496,7 +4561,9 @@ fn host_applications(
                  "the sleep default was not noted for Settings: {error}"
              ));
          }
@@ -1620,10 +1665,25 @@ index 41744b0..f1e7e61 100644
              say(
                  match kernel.as_ref().map(kobo_hal::sleep::KernelSleep::family) {
                      Some(kobo_hal::sleep::Family::MediaTek) => "sleeping in place is on",
-@@ -4553,6 +4597,29 @@ fn host_applications(
+@@ -4553,6 +4620,44 @@ fn host_applications(
              // the runtime is still serving the panel rather than merely that
              // the process has not been reaped.
              watchdog.beat();
++            // Looked at while the button is still down, so the owner sees
++            // when to let go.
++            let hold_left = power_off::BUTTON.left(now).filter(|_| standalone);
++            if hold_left == Some(Duration::ZERO) {
++                return Ok(power_off::end_session(
++                    dimmed.take().unwrap_or_else(|| Dimmed::new(frontlight)),
++                    display,
++                    whole_screen,
++                    &mut power,
++                    &mut apps,
++                    &mut awake_holds,
++                    &events,
++                    &visited,
++                ));
++            }
 +            // Pressed again, or refused, before the reader was at rest.
 +            if power.state() == kobod::power::State::Awake {
 +                if let Some(mut light) = dimmed.take() {
@@ -1650,7 +1710,15 @@ index 41744b0..f1e7e61 100644
              wallpaper.expire(now);
              if let Some(radio) = bluetooth.as_ref().filter(|radio| radio.scan_expired(now)) {
                  while_beating(watchdog, || radio.stop_scan());
-@@ -5227,7 +5294,35 @@ fn host_applications(
+@@ -5194,6 +5299,7 @@ fn host_applications(
+                 // So a charger pulled out while nobody is touching the panel
+                 // is noticed in seconds rather than at the next heartbeat.
+                 .min(STATUS_POLL)
++                .min(hold_left.unwrap_or(BEAT_INTERVAL))
+                 .min(cover_sleep.wait(Instant::now()))
+                 .min(
+                     back_offered
+@@ -5227,7 +5333,35 @@ fn host_applications(
                          .and_then(|open| open.due(navigation_millis))
                          .unwrap_or(BEAT_INTERVAL),
                  );
@@ -1687,7 +1755,7 @@ index 41744b0..f1e7e61 100644
              quiet = matches!(received, Err(RecvTimeoutError::Timeout));
              match received {
                  Ok(Event::Stopping(number)) => {
-@@ -5687,23 +5782,23 @@ fn host_applications(
+@@ -5687,23 +5821,23 @@ fn host_applications(
                          }
                          GpioEvent::Button {
                              button: gpio::Button::Power,
@@ -1716,7 +1784,7 @@ index 41744b0..f1e7e61 100644
                                  power.state()
                              ));
                              match action {
-@@ -5715,21 +5810,54 @@ fn host_applications(
+@@ -5715,21 +5849,54 @@ fn host_applications(
                                      }
                                  }
                                  Some(kobod::power::ButtonAction::Sleep) => {
@@ -1777,7 +1845,7 @@ index 41744b0..f1e7e61 100644
                                          }
                                          Err(reason) => {
                                              say(&format!("power handback deferred: {reason:?}"));
-@@ -5861,6 +5989,43 @@ fn host_applications(
+@@ -5861,6 +6028,44 @@ fn host_applications(
                      };
                      let orientation = apps[index].orientation;
                      let landscape_turn = apps[index].landscape_turn;
@@ -1810,6 +1878,7 @@ index 41744b0..f1e7e61 100644
 +                                &mut services,
 +                                appearance_of(display),
 +                            ) {
++                                light_memory::keep_current(light, display.profile().warmth);
 +                                panel.paint(display, whole_screen, &surface)?;
 +                                if panel.quick.is_none() && apps[index].name == "settings" {
 +                                    apps[index].send(Message::Lifecycle(Lifecycle::Foreground))?;
@@ -1821,7 +1890,7 @@ index 41744b0..f1e7e61 100644
                      // A held word being drawn out owns the finger from the
                      // moment it was washed until it lifts: nothing it passes
                      // over is pressed, and the lift is no tap.
-@@ -6316,6 +6481,8 @@ fn host_applications(
+@@ -6316,6 +6521,8 @@ fn host_applications(
                      };
                      match frame.message {
                          Message::SuspendReady { generation, ready } => {
@@ -1830,7 +1899,7 @@ index 41744b0..f1e7e61 100644
                              if let Some(effect) = power.acknowledge(id, generation, ready) {
                                  apply_power_effect(&mut apps, effect)?;
                                  last_activity = Instant::now();
-@@ -6474,6 +6641,11 @@ fn host_applications(
+@@ -6474,6 +6681,11 @@ fn host_applications(
                              apps[index].landscape_turn = turn;
                          }
                          Message::SetOrientation(orientation) => {
@@ -1842,7 +1911,44 @@ index 41744b0..f1e7e61 100644
                              apps[index].orientation = orientation;
                              redraw_field(&mut apps[index]);
                              apps[index].redrawn |= id != front;
-@@ -7659,10 +7831,15 @@ fn host_applications(
+@@ -6779,12 +6991,30 @@ fn host_applications(
+                                     kobo_protocol::DeviceRequest::SetFrontlight { .. }
+                                     | kobo_protocol::DeviceRequest::ReadFrontlight
+                                     | kobo_protocol::DeviceRequest::SetWarmth { .. }
+-                                    | kobo_protocol::DeviceRequest::ReadWarmth => light_request(
+-                                        frontlight,
+-                                        display.profile().warmth,
+-                                        &request,
+-                                        &mut services,
+-                                    ),
++                                    | kobo_protocol::DeviceRequest::ReadWarmth => {
++                                        let mapping = display.profile().warmth;
++                                        let answer = light_request(
++                                            frontlight,
++                                            mapping,
++                                            &request,
++                                            &mut services,
++                                        );
++                                        // Not behind the sleeping picture,
++                                        // where the lamp is only dark until
++                                        // the reader wakes.
++                                        if let Some(light) = frontlight.filter(|_| {
++                                            standalone
++                                                && dimmed.is_none()
++                                                && matches!(
++                                                    request,
++                                                    kobo_protocol::DeviceRequest::SetFrontlight { .. }
++                                                        | kobo_protocol::DeviceRequest::SetWarmth { .. }
++                                                )
++                                        }) {
++                                            light_memory::keep_current(light, mapping);
++                                        }
++                                        answer
++                                    }
+                                     kobo_protocol::DeviceRequest::ReadBluetooth => {
+                                         bluetooth.as_ref().map_or(
+                                             kobo_protocol::DeviceResult::Denied(
+@@ -7659,10 +7889,15 @@ fn host_applications(
                      ceiling = last_activity + limits.ceiling;
                      continue;
                  }
@@ -1862,7 +1968,7 @@ index 41744b0..f1e7e61 100644
                          if !power.entered(generation) {
                              continue;
                          }
-@@ -7682,15 +7859,18 @@ fn host_applications(
+@@ -7682,15 +7917,18 @@ fn host_applications(
                          // pressed the power button a moment after waking the
                          // reader, while its radios were still coming back,
                          // watched it restart instead of sleep.
@@ -1884,7 +1990,23 @@ index 41744b0..f1e7e61 100644
                              Some(None)
                          } else if free_to_sleep() {
                              None
-@@ -7719,6 +7899,9 @@ fn host_applications(
+@@ -7715,10 +7953,25 @@ fn host_applications(
+                                 match rested {
+                                     Rested::Woke(rested) => break Slept::Rested(rested),
+                                     Rested::Stopping => break Slept::Wanted,
++                                    Rested::Held => {
++                                        return Ok(power_off::end_session(
++                                            light,
++                                            display,
++                                            whole_screen,
++                                            &mut power,
++                                            &mut apps,
++                                            &mut awake_holds,
++                                            &events,
++                                            &visited,
++                                        ));
++                                    }
+                                     Rested::Free => {}
                                  }
                                  picture_up = true;
                              }
@@ -1894,7 +2016,7 @@ index 41744b0..f1e7e61 100644
                              let slept = sleep_here(
                                  kernel,
                                  display,
-@@ -7751,6 +7934,7 @@ fn host_applications(
+@@ -7751,6 +8004,7 @@ fn host_applications(
                              }
                          };
                          light.back();
@@ -1902,7 +2024,7 @@ index 41744b0..f1e7e61 100644
                          let cover_moved = cover_watch.last;
                          // Whether anything was pressed or touched while the
                          // screen was coming back.
-@@ -7789,9 +7973,8 @@ fn host_applications(
+@@ -7789,9 +8043,8 @@ fn host_applications(
                              // is ignored until it lifts.
                              let _ = display.finish_pending();
                              blind = input_waiting(&events, &sender);
@@ -1914,21 +2036,36 @@ index 41744b0..f1e7e61 100644
                          }
                          match slept_here {
                              Slept::Woke(asleep, owner) => {
-@@ -8265,6 +8448,13 @@ impl<'a> Dimmed<'a> {
+@@ -8263,6 +8516,19 @@ impl<'a> Dimmed<'a> {
+             self.off = false;
+         }
      }
- }
-
++
++    /// Leaves the light off for good, on a reader about to lose its power.
++    fn stay_off(mut self) {
++        self.off();
++        self.off = false;
++    }
++}
++
 +impl Drop for Dimmed<'_> {
 +    /// A session asked to stop before the reader was at rest.
 +    fn drop(&mut self) {
 +        self.back();
 +    }
-+}
-+
+ }
+ 
  /// Why this reader cannot sleep here as it stands, where no amount of
- /// waiting changes it. Looked for before the sleeping picture goes up, so
- /// such a reader is handed back as it was and not left lying awake behind
-@@ -8727,10 +8917,10 @@ fn rest_here(
+@@ -8670,6 +8936,8 @@ impl CoverWatch<'_> {
+ enum Rested {
+     /// The power button was pressed, after this long.
+     Woke(Duration),
++    /// The power button of a standalone reader was held to switch it off.
++    Held,
+     /// The reader can now sleep properly: the cable came out, or the hold
+     /// keeping it reachable ended, or the wait after a failed sleep is over.
+     Free,
+@@ -8727,10 +8995,10 @@ fn rest_here(
      wifi: Option<&kobo_hal::wifi::Wifi>,
      free: Option<Duration>,
  ) -> Rested {
@@ -1940,7 +2077,71 @@ index 41744b0..f1e7e61 100644
      trace("resting instead of asking the kernel to sleep");
      let started = Instant::now();
      let mut kept = Vec::new();
-@@ -9343,6 +9533,7 @@ fn switch_to(
+@@ -8748,7 +9016,13 @@ fn rest_here(
+                 pressed: true,
+             })) => {
+                 let rested = started.elapsed();
+-                let until = Instant::now() + Duration::from_secs(2);
++                let standalone = kobo_hal::standalone();
++                let until = Instant::now()
++                    + if standalone {
++                        power_off::HOLD
++                    } else {
++                        Duration::from_secs(2)
++                    };
+                 while let Some(left) = until.checked_duration_since(Instant::now()) {
+                     match events.recv_timeout(left) {
+                         Ok(Event::Gpio(GpioEvent::Button {
+@@ -8763,6 +9037,9 @@ fn rest_here(
+                         Ok(other) => kept.push(other),
+                     }
+                 }
++                if standalone && power_off::BUTTON.held(Instant::now()) {
++                    break Rested::Held;
++                }
+                 break Rested::Woke(rested);
+             }
+             // A question from a computer is dropped with the input it
+@@ -9205,6 +9482,25 @@ fn end_for_battery(
+     generation: u64,
+     visited: &[String],
+     percent: u8,
++) -> String {
++    end_after_saving(
++        apps,
++        holds,
++        events,
++        generation,
++        visited,
++        &format!("the battery was at {percent}% and not charging"),
++    )
++}
++
++/// The same for whatever switches the reader off, with `why` for the log.
++fn end_after_saving(
++    apps: &mut Vec<Hosted>,
++    holds: &mut kobod::awake::Holds,
++    events: &mpsc::Receiver<Event>,
++    generation: u64,
++    visited: &[String],
++    why: &str,
+ ) -> String {
+     let mut visited = visited.to_vec();
+     let deadline = Instant::now() + BATTERY_SAVE_GRACE;
+@@ -9214,11 +9510,7 @@ fn end_for_battery(
+         visited.push(format!("{} closed after {} screens", app.name, app.painted));
+         stop_hosted(app);
+     }
+-    finish(
+-        &[],
+-        &visited,
+-        &format!("the battery was at {percent}% and not charging"),
+-    )
++    finish(&[], &visited, why)
+ }
+ 
+ /// Asks every application to save, and serves what they ask of their own
+@@ -9343,6 +9635,7 @@ fn switch_to(
      // done its work or been overtaken. If it was drawn, it is what the
      // surface holds, and the picture of the application under it was taken
      // when it was drawn over.
@@ -1948,7 +2149,7 @@ index 41744b0..f1e7e61 100644
      let covered = status.switcher.take().is_some_and(|open| open.drawn());
      if let Some(previous) = index_of(apps, front) {
          if !covered {
-@@ -10204,6 +10395,22 @@ fn start_application(
+@@ -10204,6 +10497,22 @@ fn start_application(
          identity_slot,
      } = launch;
      let mut command = application_command(&program, &child_socket, reader_offset_minutes());
@@ -1971,7 +2172,7 @@ index 41744b0..f1e7e61 100644
      // Settings shows the reader's Wi-Fi address, which an owner needs for
      // `--device` and for their router's client list. Applications cannot open
      // sockets, so the runtime looks it up for Settings and for nothing else:
-@@ -11749,6 +11956,10 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
+@@ -11749,6 +12058,10 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
  /// important the caller believes the frame to be.
  struct Painter {
      frames: FramePlanner,
@@ -1982,7 +2183,7 @@ index 41744b0..f1e7e61 100644
      /// Whether the next paint cleans what it repaints. See
      /// [`FramePlanner::plan_clean`].
      clean_next: bool,
-@@ -11759,6 +11970,8 @@ impl Painter {
+@@ -11759,6 +12072,8 @@ impl Painter {
          Self {
              frames: FramePlanner::new(width, height),
              clean_next: false,
@@ -1990,16 +2191,16 @@ index 41744b0..f1e7e61 100644
 +            asleep: false,
          }
      }
-
-@@ -11769,6 +11982,7 @@ impl Painter {
+ 
+@@ -11769,6 +12084,7 @@ impl Painter {
      /// longer there, the next paint would only redraw what changed and leave
      /// the rest of the picture showing through.
      fn forget(&mut self) {
 +        self.quick = None;
          self.frames.invalidate();
      }
-
-@@ -11788,6 +12002,13 @@ impl Painter {
+ 
+@@ -11788,6 +12104,13 @@ impl Painter {
          whole_screen: Rect,
          surface: &Surface,
      ) -> Result<(), String> {
@@ -2013,7 +2214,7 @@ index 41744b0..f1e7e61 100644
          let planned = if std::mem::take(&mut self.clean_next) {
              self.frames.plan_clean(surface)
          } else {
-@@ -11808,6 +12029,12 @@ impl Painter {
+@@ -11808,6 +12131,12 @@ impl Painter {
          surface: &Surface,
          damage: kobo_ui::Rect,
      ) -> Result<(), String> {
@@ -2026,7 +2227,7 @@ index 41744b0..f1e7e61 100644
          let Some(transition) = self.frames.plan_damage(surface, damage, PanelWaveform::Du) else {
              return Ok(());
          };
-@@ -11878,13 +12105,28 @@ impl Painter {
+@@ -11878,13 +12207,28 @@ impl Painter {
              let y = usize::try_from(update.region.y).map_err(|_| out_of_surface())?;
              let width = usize::try_from(update.region.width).map_err(|_| out_of_surface())?;
              let height = usize::try_from(update.region.height).map_err(|_| out_of_surface())?;
@@ -2062,6 +2263,405 @@ index 41744b0..f1e7e61 100644
          }
          .map_err(|error| format!("prepare the frame: {error}"))?;
          let converted = started.elapsed();
+@@ -11975,6 +12319,13 @@ impl TouchSink {
+     /// Same policy as taps: between applications a press is dropped, not
+     /// queued for whatever comes up next.
+     fn send_gpio(&self, event: GpioEvent) {
++        if let GpioEvent::Button {
++            button: gpio::Button::Power,
++            pressed,
++        } = event
++        {
++            power_off::BUTTON.event(pressed, Instant::now());
++        }
+         let guard = self
+             .0
+             .lock()
+diff --git a/crates/kobod/src/device/light_memory.rs b/crates/kobod/src/device/light_memory.rs
+new file mode 100644
+index 0000000..4653cb9
+--- /dev/null
++++ b/crates/kobod/src/device/light_memory.rs
+@@ -0,0 +1,192 @@
++//! The light a standalone reader was left at, kept for its next start.
++//!
++//! With a stock reader beside it, Cobalt puts the light back as it found it
++//! and that reader remembers. Alone, nothing else does: the driver starts
++//! every boot at a level of its own.
++use super::{trace, COBALT_ROOT};
++use kobo_hal::frontlight::Frontlight;
++use kobo_profile::Warmth;
++use std::fs;
++use std::io::{self, Write as _};
++use std::path::{Path, PathBuf};
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++struct Light {
++    brightness: u8,
++    warmth: Option<u8>,
++}
++
++impl Light {
++    fn parse(text: &str) -> Option<Self> {
++        let (mut brightness, mut warmth) = (None, None);
++        for line in text.lines() {
++            let (key, value) = line.split_once('=')?;
++            let level = value.trim().parse::<u8>().ok().filter(|level| *level <= 100)?;
++            match key.trim() {
++                "brightness" => brightness = Some(level),
++                "warmth" => warmth = Some(level),
++                _ => return None,
++            }
++        }
++        Some(Self {
++            brightness: brightness?,
++            warmth,
++        })
++    }
++
++    fn text(self) -> String {
++        let warmth = self
++            .warmth
++            .map_or_else(String::new, |warmth| format!("warmth={warmth}\n"));
++        format!("brightness={}\n{warmth}", self.brightness)
++    }
++
++    /// Writes the record whole or not at all, and not again when it already
++    /// says this, because the book partition is flash.
++    fn save(self, root: &Path) -> io::Result<()> {
++        let path = file(root);
++        if Self::load(root) == Some(self) {
++            return Ok(());
++        }
++        let folder = path.parent().ok_or(io::ErrorKind::NotFound)?;
++        fs::create_dir_all(folder)?;
++        let temporary = folder.join(".vision5-light.writing");
++        let mut writing = fs::File::create(&temporary)?;
++        writing.write_all(self.text().as_bytes())?;
++        writing.sync_all()?;
++        drop(writing);
++        fs::rename(&temporary, &path)?;
++        kobo_protocol::durability::sync_directory(folder)
++    }
++
++    fn load(root: &Path) -> Option<Self> {
++        Self::parse(&fs::read_to_string(file(root)).ok()?)
++    }
++}
++
++/// Beside the applications' own folders. None can be given this one, because
++/// an application's identifier has no dot in it.
++fn file(root: &Path) -> PathBuf {
++    root.join("state/vision5-light.txt")
++}
++
++/// Keeps `brightness` and the warmth the lamp is at now. A partition that
++/// cannot be written costs only the memory.
++pub(super) fn keep(light: &Frontlight, mapping: Warmth, brightness: u8) {
++    let kept = Light {
++        brightness,
++        warmth: light.warmth(mapping).ok().map(|warmth| warmth.percent),
++    };
++    if let Err(error) = kept.save(Path::new(COBALT_ROOT)) {
++        trace(&format!("the light was not kept for the next start: {error}"));
++    }
++}
++
++/// Keeps the light as it is after somebody changed it.
++pub(super) fn keep_current(light: &Frontlight, mapping: Warmth) {
++    if let Some(brightness) = light.percent() {
++        keep(light, mapping, brightness);
++    }
++}
++
++/// Puts the kept light back, if there is one.
++pub(super) fn restore(light: &Frontlight, mapping: Warmth) {
++    if let Some(kept) = Light::load(Path::new(COBALT_ROOT)) {
++        apply(kept, light, mapping);
++    }
++}
++
++fn apply(kept: Light, light: &Frontlight, mapping: Warmth) {
++    if let Some(warmth) = kept.warmth {
++        if let Err(error) = light.set_warmth(mapping, warmth) {
++            trace(&format!("the kept warmth was refused: {error}"));
++        }
++    }
++    if let Err(error) = light.set(kept.brightness) {
++        trace(&format!("the kept brightness was refused: {error}"));
++    }
++}
++
++#[cfg(test)]
++mod vision5_tests {
++    use super::*;
++    use kobo_profile::LightLayout;
++
++    fn scratch(name: &str) -> PathBuf {
++        let root = std::env::temp_dir().join(format!("kobod-kept-{}-{name}", std::process::id()));
++        let _ = fs::remove_dir_all(&root);
++        fs::create_dir_all(&root).expect("create");
++        root
++    }
++
++    const fn light(brightness: u8, warmth: Option<u8>) -> Light {
++        Light { brightness, warmth }
++    }
++
++    #[test]
++    fn a_record_reads_back_as_it_was_written() {
++        assert_eq!(light(35, Some(70)).text(), "brightness=35\nwarmth=70\n");
++        assert_eq!(light(35, None).text(), "brightness=35\n");
++        for kept in [light(0, Some(0)), light(100, Some(100)), light(7, None)] {
++            assert_eq!(Light::parse(&kept.text()), Some(kept));
++        }
++        assert_eq!(
++            Light::parse(" warmth = 20 \r\nbrightness = 5 \r\n"),
++            Some(light(5, Some(20)))
++        );
++    }
++
++    #[test]
++    fn a_damaged_record_is_no_record() {
++        for text in [
++            "",
++            "\0\0\0\0",
++            "warmth=20\n",
++            "brightness=101\n",
++            "brightness=-1\n",
++            "brightness=\nwarmth=20\n",
++            "brightness=40\nwarmth=300\n",
++            "brightness=40\nwar",
++        ] {
++            assert_eq!(Light::parse(text), None, "{text:?}");
++        }
++    }
++
++    #[test]
++    fn saving_replaces_the_record_and_leaves_nothing_beside_it() {
++        let root = scratch("save");
++        assert_eq!(Light::load(&root), None);
++        for kept in [light(40, Some(30)), light(0, Some(30)), light(0, Some(30))] {
++            kept.save(&root).expect("save");
++            assert_eq!(Light::load(&root), Some(kept));
++        }
++        let names: Vec<_> = fs::read_dir(root.join("state"))
++            .expect("list")
++            .map(|entry| entry.expect("entry").file_name())
++            .collect();
++        assert_eq!(names, ["vision5-light.txt"]);
++        fs::remove_dir_all(root).expect("remove");
++    }
++
++    #[test]
++    fn a_kept_light_sets_both_controls_again() {
++        let root = scratch("apply");
++        for (control, files) in [
++            ("mxc_msp430_fl.0", [("brightness", "10"), ("max_brightness", "100")]),
++            ("lm3630a_led", [("color", "0"), ("max_color", "10")]),
++        ] {
++            fs::create_dir_all(root.join(control)).expect("create");
++            for (name, value) in files {
++                fs::write(root.join(control).join(name), value).expect("write");
++            }
++        }
++        let lamp = Frontlight::open_in_layout(&root, LightLayout::Split).expect("a light");
++        let mapping = Warmth::Balance {
++            warmest_at_zero: true,
++        };
++        apply(light(45, Some(70)), &lamp, mapping);
++        assert_eq!(lamp.percent(), Some(45));
++        assert_eq!(lamp.warmth(mapping).expect("warmth").percent, 70);
++        fs::remove_dir_all(root).expect("remove");
++    }
++}
+diff --git a/crates/kobod/src/device/power_off.rs b/crates/kobod/src/device/power_off.rs
+new file mode 100644
+index 0000000..57af4e6
+--- /dev/null
++++ b/crates/kobod/src/device/power_off.rs
+@@ -0,0 +1,181 @@
++//! Holding the power button of a standalone reader to switch it off.
++use super::{
++    appearance_of, apply_power_effect, end_after_saving, light_memory, metrics_for, say, trace,
++    Dimmed, Event, Hosted, Painter,
++};
++use kobo_hal::display::DisplaySession;
++use kobo_hal::Rect;
++use kobo_ui::{Chrome, Node, NodeId, Scheme, Screen, Surface};
++use std::process::{Command, Stdio};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::Receiver;
++use std::sync::{Mutex, PoisonError};
++use std::time::{Duration, Instant};
++
++/// How long the button is held. Well short of the eight seconds or so after
++/// which the hardware cuts the power by itself.
++pub(super) const HOLD: Duration = Duration::from_millis(2_500);
++
++/// The power button as its own thread sees it, so a loop that was busy
++/// neither takes a short press for a long one nor misses a release.
++pub(super) static BUTTON: Button = Button(Mutex::new(None));
++
++/// Set when the session ended to switch the reader off.
++pub(super) static CHOSEN: AtomicBool = AtomicBool::new(false);
++
++pub(super) struct Button(Mutex<Option<Instant>>);
++
++impl Button {
++    pub(super) fn event(&self, pressed: bool, now: Instant) {
++        let mut since = self.0.lock().unwrap_or_else(PoisonError::into_inner);
++        *since = if pressed { since.or(Some(now)) } else { None };
++    }
++
++    /// How much longer it has to be held, nothing once that is long enough,
++    /// and `None` while it is up.
++    pub(super) fn left(&self, now: Instant) -> Option<Duration> {
++        let since = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
++        since.map(|since| HOLD.saturating_sub(now.saturating_duration_since(since)))
++    }
++
++    pub(super) fn held(&self, now: Instant) -> bool {
++        self.left(now) == Some(Duration::ZERO)
++    }
++}
++
++/// Says the reader is off at once, so the finger can lift, and then has the
++/// applications save and closes them. The power goes in the hand-back.
++#[allow(
++    clippy::too_many_arguments,
++    reason = "everything a session has to let go of"
++)]
++pub(super) fn end_session(
++    mut light: Dimmed<'_>,
++    display: &DisplaySession,
++    whole_screen: Rect,
++    power: &mut kobod::power::Power,
++    apps: &mut Vec<Hosted>,
++    holds: &mut kobod::awake::Holds,
++    events: &Receiver<Event>,
++    visited: &[String],
++) -> String {
++    say("the power button was held; switching the reader off");
++    CHOSEN.store(true, Ordering::Release);
++    if let (Some(lamp), Some(level)) = (light.frontlight, light.level) {
++        light_memory::keep(lamp, display.profile().warmth, level);
++    }
++    light.stay_off();
++    if let Err(error) = show(display, whole_screen) {
++        trace(&format!("could not show the powered off screen: {error}"));
++    }
++    // As for an empty battery, a save already asked for is asked for afresh.
++    if let Some(effect) = power.abort(kobod::power::Refusal::Busy) {
++        let _ignored = apply_power_effect(apps, effect);
++    }
++    let generation = power.generation().saturating_add(1);
++    end_after_saving(
++        apps,
++        holds,
++        events,
++        generation,
++        visited,
++        "the power button was held",
++    )
++}
++
++/// Starts the system's own shutdown and leaves it running: it stops this
++/// process with every other one before it unmounts the books.
++pub(super) fn start() -> Result<(), String> {
++    Command::new("/sbin/poweroff")
++        .stdin(Stdio::null())
++        .spawn()
++        .map(drop)
++        .map_err(|error| format!("start the power off: {error}"))
++}
++
++fn screen() -> Screen {
++    Screen::new(
++        0,
++        vec![Node::Splash {
++            id: NodeId(1),
++            glyph: None,
++            title: "Powered off".to_owned(),
++            summary: String::new(),
++        }],
++    )
++}
++
++/// Always black on white, and waited for: it stays on the panel for as long
++/// as the reader is off.
++fn show(display: &DisplaySession, whole_screen: Rect) -> Result<(), String> {
++    let screen = screen();
++    let metrics = metrics_for(&screen);
++    let mut surface = Surface::new(
++        usize::try_from(whole_screen.width).unwrap_or(0),
++        usize::try_from(whole_screen.height).unwrap_or(0),
++    );
++    kobo_ui::render_oriented(
++        &screen,
++        &metrics,
++        &Chrome::with_back(false)
++            .with_appearance(appearance_of(display))
++            .with_scheme(Scheme::Light),
++        &(),
++        &mut surface,
++        None,
++        kobo_ui::Orientation::Portrait,
++    );
++    // A fresh planner draws the whole panel with the full waveform.
++    Painter::new(surface.width, surface.height).paint(display, whole_screen, &surface)?;
++    display
++        .finish_pending()
++        .map(|_| ())
++        .map_err(|error| format!("finish drawing: {error}"))
++}
++
++#[cfg(test)]
++mod vision5_tests {
++    use super::*;
++    use kobo_ui::{DisplayMetrics, LayoutKind, TextScale};
++
++    #[test]
++    fn only_a_press_held_long_enough_switches_off() {
++        let button = Button(Mutex::new(None));
++        let start = Instant::now();
++        let at = |millis| start + Duration::from_millis(millis);
++        assert_eq!(button.left(at(0)), None);
++        button.event(true, at(0));
++        assert_eq!(button.left(at(0)), Some(HOLD));
++        assert_eq!(button.left(at(2_499)), Some(Duration::from_millis(1)));
++        assert!(!button.held(at(2_499)));
++        assert!(button.held(at(2_500)));
++        assert!(button.held(at(9_000)));
++        button.event(false, at(9_000));
++        assert!(!button.held(at(9_001)));
++    }
++
++    #[test]
++    fn short_presses_do_not_add_up_and_a_repeated_edge_does_not_start_over() {
++        let button = Button(Mutex::new(None));
++        let start = Instant::now();
++        let at = |millis| start + Duration::from_millis(millis);
++        button.event(true, at(0));
++        button.event(false, at(2_000));
++        button.event(true, at(2_100));
++        assert!(!button.held(at(4_599)));
++        button.event(true, at(4_000));
++        assert!(button.held(at(4_600)));
++    }
++
++    #[test]
++    fn the_last_screen_is_one_line() {
++        for scale in TextScale::STEPS {
++            let metrics = DisplayMetrics::for_panel(1264, 1680, 300, scale);
++            let layout = screen().layout_with(&metrics, &Chrome::with_back(false));
++            assert!(layout
++                .nodes
++                .iter()
++                .any(|node| node.kind == LayoutKind::SplashTitle && node.text_lines.len() == 1));
++        }
++    }
++}
 diff --git a/crates/kobod/src/main.rs b/crates/kobod/src/main.rs
 index 64299ad..b489c40 100644
 --- a/crates/kobod/src/main.rs

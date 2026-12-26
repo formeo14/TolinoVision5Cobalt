@@ -298,6 +298,22 @@ class ScriptTest(unittest.TestCase):
         self.assertLess(guard, rescue.index("telnetd -l"))
         self.assertIn("\t\treturn\n", rescue[guard:rescue.index("telnetd -l")])
 
+    def test_everything_released_is_uploaded_and_has_a_checksum(self):
+        root = SCRIPTS.parent
+        workflow = (root / ".github" / "workflows" / "build.yml").read_text()
+        artifact, release = workflow.split("- name: Publish the rolling release\n")
+        guard = "if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+        self.assertTrue(release.lstrip().startswith(guard))
+        files = re.findall(r"^ +out/(\S+)$", release, re.MULTILINE)
+        self.assertEqual(set(files), {
+            "SHA256SUMS", "epdc_test", "make-ram-image.py", "mkcpio.py", "mtp_daemon",
+            "mxcfb_shim.so", "vision5-boot-initramfs.cpio.gz",
+            "vision5-ramtest-initramfs.cpio.gz", "vision5-system-payload.tar.gz"})
+        sums = (root / "scripts" / "build-all.sh").read_text().split("\nstep_sums() {\n")[1]
+        for file in files:
+            self.assertIn(f" out/{file}\n", artifact)
+            self.assertIn(file, sums)
+
     def test_the_patch_brings_every_module_it_declares(self):
         patch = (SCRIPTS.parent / "patches" / "cobalt-vision5.patch").read_text(encoding="utf-8")
         for part in patch.split("diff --git ")[1:]:

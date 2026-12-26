@@ -16,6 +16,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # For the rolling release below. Pull requests from forks never get it.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -41,12 +44,42 @@ jobs:
             out/epdc_test
             out/make-ram-image.py
             out/mkcpio.py
+            out/mtp_daemon
             out/mxcfb_shim.so
             out/vision5-boot-initramfs.cpio.gz
             out/vision5-ramtest-initramfs.cpio.gz
             out/vision5-system-payload.tar.gz
             out/wpa_cli
             out/wpa_supplicant
+      - name: Publish the rolling release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Latest Vision 5 Cobalt build"
+          notes="Commit ${{ github.sha }}"
+          files=(
+            out/SHA256SUMS
+            out/epdc_test
+            out/make-ram-image.py
+            out/mkcpio.py
+            out/mtp_daemon
+            out/mxcfb_shim.so
+            out/vision5-boot-initramfs.cpio.gz
+            out/vision5-ramtest-initramfs.cpio.gz
+            out/vision5-system-payload.tar.gz
+          )
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "${files[@]}" --clobber
+            gh release edit latest --prerelease --title "$title" --notes "$notes"
+            # The notes name the commit, so a tag left behind is no failure.
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null ||
+              echo "::warning::the latest tag still points at an older commit"
+          else
+            gh release create latest "${files[@]}" --prerelease --target "$GITHUB_SHA" \
+              --title "$title" --notes "$notes"
+          fi
 
   # Beside the build rather than before it, so a failing check still leaves
   # the artifacts to look at.

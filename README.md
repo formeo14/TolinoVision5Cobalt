@@ -20,6 +20,7 @@ marked.
 | `vision5-system-payload.tar.gz` | Cobalt, the five default apps, MTP, Wi-Fi tools and CA certificates |
 | `cobalt-vision5-armv7.tar.gz` | `kobod`, the launcher and all built-in apps, static ARMv7 |
 | `epdc_test` | static display, touch and key test |
+| `mtp_daemon` | static MTP responder, also in the payload and the RAM test image |
 | `mxcfb_shim.so` | `LD_PRELOAD` library that translates Nickel's display requests |
 | `wpa_supplicant`, `wpa_cli` | static, for WPA2 with a password and open networks |
 | `busybox`, `make-ram-image.py`, `mkcpio.py`, `SHA256SUMS` | for the steps below |
@@ -28,6 +29,13 @@ GitHub Actions and GitLab CI both run `scripts/build-all.sh --install-deps`,
 which also works on any x86_64 Ubuntu 24.04. All sources are pinned in
 [versions.env](versions.env). A second CI job runs the patched crates' tests
 and does not hold back the artifacts.
+
+Every push to `main` also replaces the files of the
+[`latest` prerelease](https://github.com/formeo14/TolinoVision5Cobalt/releases/tag/latest),
+so each has a fixed address:
+`https://github.com/formeo14/TolinoVision5Cobalt/releases/download/latest/<file>`.
+It leaves out some files that `SHA256SUMS` lists, so check a download with
+`sha256sum --check --ignore-missing SHA256SUMS`.
 
 ## Trying it from RAM
 
@@ -173,6 +181,15 @@ requested level once the previous write finishes.
 
 A short Power press turns off the light and shows the sleep screen at once;
 apps save behind it. A second press restores the previous brightness and app.
+Holding Power for 2.5 seconds, awake or asleep, switches the reader off: the
+light goes out, the screen says **Powered off** while Power is still held,
+apps save, and `poweroff` unmounts the book partition. This has not run on a
+reader yet. Holding on for 8 to 10 seconds is the hardware's own reset, which
+saves nothing.
+
+Brightness and warmth are kept in `.adds/cobalt/state/vision5-light.txt` and
+set again at the next start.
+
 The RAM image keeps its wake lock, so the CPU and Wi-Fi can still use power
 and the automatic restart timer still runs. Kernel suspend remains unverified.
 

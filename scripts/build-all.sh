@@ -143,7 +143,7 @@ step_busybox() {
 	"${make[@]}" -j"$JOBS" busybox
 	require_static "$source/busybox"
 	applets=$(qemu-arm -r 3.0.35 "$source/busybox" --list)
-	for applet in sh mount mknod mkdir dirname sed tee ifconfig udhcpd telnetd timeout \
+	for applet in sh mount mknod mkdir dirname grep ls sed tee ifconfig udhcpd telnetd timeout \
 		sleep chmod sync reboot poweroff nohup cat uname umount killall tr insmod rmmod \
 		lsmod udhcpc ip ping wget nslookup; do
 		grep -qx "$applet" <<<"$applets" || die "BusyBox was built without $applet"

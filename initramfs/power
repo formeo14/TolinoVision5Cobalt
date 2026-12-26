@@ -1,6 +1,71 @@
 #!/bin/sh
 # Installed as /sbin/poweroff and /sbin/reboot, which Cobalt calls by path.
-# PID 1 is a script with no shutdown handling, so both act at once.
+# PID 1 is a script with no shutdown handling, so everything it would do for the
+# book partition happens here. FAT has no journal, so nothing is switched off
+# while that partition can still be written to.
+export PATH=/sbin:/bin
+ONBOARD=/mnt/onboard
+
+log() {
+	echo "${0##*/}: $*" | tee -a /tmp/ramtest.log >/dev/console
+}
+
+writable() {
+	grep -q '^/dev/mmcblk0p4 [^ ]* [^ ]* rw[, ]' /proc/mounts
+}
+
+# Cobalt, the Wi-Fi programs and whatever else has a file or its working
+# directory on the partition. Kernel threads and dead processes have no exe.
+writers() {
+	for process in /proc/[0-9]*; do
+		pid=${process#/proc/}
+		[ "$pid" -ne 1 ] && [ "$pid" -ne $$ ] && [ -e "$process/exe" ] || continue
+		case $(cat "$process/comm" 2>/dev/null) in
+		kobod | kobo-* | wpa_supplicant | wpa_cli | wifi-event | udhcpc) ;;
+		*) ls -l "$process/cwd" "$process/exe" "$process/fd" 2>/dev/null |
+			grep -q " $ONBOARD" || continue ;;
+		esac
+		echo "$pid"
+	done
+}
+
+stop_writers() {
+	for signal in TERM KILL; do
+		tries=0
+		while [ $tries -lt 5 ]; do
+			running=$(writers)
+			[ -n "$running" ] || return 0
+			# shellcheck disable=SC2086
+			kill -$signal $running 2>/dev/null
+			sleep 1
+			tries=$((tries + 1))
+		done
+	done
+	log "still running: $(writers | tr '\n' ' ')"
+}
+
+# The caller may be one of the programs stopped here, or a shell in a folder on
+# the partition.
+trap '' HUP INT TERM
+cd /
+# init starts nothing again once this exists.
+: >/tmp/stopping
+stop_writers
 sync
-[ ! -b /dev/mmcblk0p4 ] || /bin/busybox mount -t vfat -o remount,ro /dev/mmcblk0p4 /mnt/onboard
+if grep -q '^/dev/mmcblk0p4 ' /proc/mounts; then
+	# The programs are mounted on top of the partition and go first.
+	umount $ONBOARD/.adds/cobalt/bin 2>>/tmp/ramtest.log
+	umount $ONBOARD 2>>/tmp/ramtest.log ||
+		mount -t vfat -o remount,ro /dev/mmcblk0p4 $ONBOARD 2>>/tmp/ramtest.log
+	if writable; then
+		log "the book partition is busy, asking the kernel to make it read-only"
+		echo u >/proc/sysrq-trigger
+		sleep 5
+	fi
+	sync
+	if writable; then
+		log "NOT done, the book partition is still writable"
+		exit 1
+	fi
+fi
 exec /bin/busybox "${0##*/}" -f

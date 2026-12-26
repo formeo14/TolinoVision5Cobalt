@@ -110,9 +110,21 @@ class ImageTest(unittest.TestCase):
             self.assertNotIn("etc/mount-onboard", names)
 
     def test_an_initramfs_that_already_mounts_storage_is_refused(self):
-        marked = [regular("init", b"test"), ("etc", stat.S_IFDIR | 0o755, b"", (0, 0)),
-                  regular("etc/mount-onboard", b"")]
-        self.assert_initramfs_refused("--enable-storage", mkcpio.pack(marked))
+        etc = ("etc", stat.S_IFDIR | 0o755, b"", (0, 0))
+        for marker in (regular("etc/mount-onboard", b""),
+                       ("etc/mount-onboard", stat.S_IFDIR | 0o755, b"", (0, 0)),
+                       ("etc/mount-onboard", stat.S_IFLNK | 0o777, b"/init", (0, 0)),
+                       ("etc/mount-onboard", stat.S_IFIFO | 0o644, b"", (0, 0)),
+                       regular("./etc//mount-onboard", b""),
+                       regular("etc/../etc/mount-onboard", b"")):
+            marked = mkcpio.pack([regular("init", b"test"), etc, marker])
+            self.assert_initramfs_refused("--enable-storage", marked)
+        linked = [regular("init", b"test"), ("other", stat.S_IFDIR | 0o755, b"", (0, 0)),
+                  ("etc", stat.S_IFLNK | 0o777, b"other", (0, 0)),
+                  regular("other/mount-onboard", b"")]
+        self.assert_initramfs_refused("--enable-storage", mkcpio.pack(linked))
+        hidden = mkcpio.pack([regular("init", b"test"), etc, regular("etc/mount-onboard\0x", b"")])
+        self.assert_initramfs_refused("null byte", hidden)
 
     def test_other_boards_and_damaged_images_are_refused(self):
         other = self.write("other.img", stock_image(b"\x1f\x8b", b"ntx_6sll"))
@@ -152,6 +164,7 @@ class ImageTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as printed:
                 ram.main()
         self.assertIn("storage: /dev/mmcblk0p4", printed.getvalue())
+        self.assertIn("rescue access: NONE", printed.getvalue())
         ramdisk = ram.read_image(output)[2]
         self.assertEqual(ram.extract(ramdisk, "lib/modules/8189fs.ko"), MODULE)
         self.assertEqual(ram.extract(ramdisk, "etc/mount-onboard"), b"")
@@ -225,7 +238,31 @@ class ScriptTest(unittest.TestCase):
             self.assertFalse(set(re.findall(r"mmcblk\w*", script)) - {"mmcblk0p4"}, path)
         self.assertEqual(nodes, ["mknod -m 600 /dev/mmcblk0p4 b 179 4"])
         init = (SCRIPTS.parent / "initramfs" / "init").read_text()
-        self.assertIn("storage() {\n\t[ -e /etc/mount-onboard ] || return 0\n", init)
+        self.assertIn("storage() {\n\t[ -f /etc/mount-onboard ] && "
+                      "[ ! -L /etc/mount-onboard ] || return 0\n", init)
+
+    def test_nothing_is_switched_off_before_the_book_partition_is_offline(self):
+        initramfs = SCRIPTS.parent / "initramfs"
+        power = (initramfs / "power").read_text()
+        steps = [power.index(step) for step in (
+            "\n: >/tmp/stopping\n", "\nstop_writers\n", "\tumount $ONBOARD/.adds/cobalt/bin ",
+            "\tumount $ONBOARD ", "\t\texit 1\n", "\nexec /bin/busybox ")]
+        self.assertEqual(steps, sorted(steps))
+        init = (initramfs / "init").read_text()
+        self.assertLess(init.index("while writable; do"), init.index("echo b >/proc/sysrq-trigger"))
+
+    def test_telnet_never_starts_in_an_image_with_wifi(self):
+        rescue = (SCRIPTS.parent / "initramfs" / "init").read_text().split("\nrescue() {\n")[1]
+        guard = rescue.index("if [ -e /lib/modules/8189fs.ko ]; then")
+        self.assertLess(guard, rescue.index("telnetd -l"))
+        self.assertIn("\t\treturn\n", rescue[guard:rescue.index("telnetd -l")])
+
+    def test_the_patch_brings_every_module_it_declares(self):
+        patch = (SCRIPTS.parent / "patches" / "cobalt-vision5.patch").read_text(encoding="utf-8")
+        for part in patch.split("diff --git ")[1:]:
+            folder = re.match(r"a/(\S+)/", part)[1]
+            for module in re.findall(r"^\+(?:pub )?mod (\w+);", part, re.MULTILINE):
+                self.assertIn(f"\n+++ b/{folder}/{module}.rs\n", patch)
 
 
 if __name__ == "__main__":

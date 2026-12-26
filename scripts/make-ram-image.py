@@ -84,6 +84,9 @@ def records(archive):
         if not length or len(name) != length or name[-1] or end > len(archive):
             raise ValueError(f"the entry at offset {at} is cut short")
         name = name[:-1].decode()
+        # The kernel would end the name there.
+        if "\0" in name:
+            raise ValueError(f"the name at offset {at} has a null byte in it")
         closed = name == "TRAILER!!!"
         if not closed:
             yield name, mode, archive[data:end]
@@ -127,6 +130,9 @@ def check_initramfs(ramdisk, source):
         if stat.S_ISBLK(mode):
             sys.exit(f"{source} contains the block device {name}")
         raw_parts = [p for p in name.split("/") if p and p != "."]
+        # Of any type and in any folder, because /etc could be a link to it.
+        if raw_parts[-1:] == [posixpath.basename(STORAGE_MARKER)]:
+            sys.exit(f"{source} already mounts storage; only --enable-storage may ask for that")
         if any(p == ".." for p in raw_parts):
             continue
         path = "/" + "/".join(raw_parts)
@@ -147,8 +153,6 @@ def check_initramfs(ramdisk, source):
         mode, data = files.get(path, (0, b""))
         return stat.S_ISREG(mode) and mode & 0o111 and data
 
-    if "/" + STORAGE_MARKER in files:
-        sys.exit(f"{source} already mounts storage; only --enable-storage may ask for that")
     if not executable("/init"):
         sys.exit(f"{source} has no executable /init")
     first = files["/init"][1].split(b"\n", 1)[0]
@@ -239,7 +243,13 @@ def main():
                   module, options.enable_storage)
     pathlib.Path(options.output).write_bytes(image)
     print(f"stock image: {'the known 16.2.0 image' if known else 'NOT the known 16.2.0 image'}")
-    print(f"rescue access: {'adb' if adbd else 'telnet over USB network (192.168.7.2)'}")
+    rescue = "telnet over USB network (192.168.7.2)"
+    if adbd:
+        rescue = "adb"
+    elif module:
+        # telnet has no password, so /init keeps it off an image with Wi-Fi.
+        rescue = "NONE, an image with Wi-Fi needs --adbd-from for it"
+    print(f"rescue access: {rescue}")
     print(f"Wi-Fi: {'8189fs.ko' if module else 'no module, so off'}")
     print(f"storage: {'/dev/mmcblk0p4, read and write' if options.enable_storage else 'not mounted'}")
     print(f"{options.output}: {len(image)} bytes, sha256 {hashlib.sha256(image).hexdigest()}")

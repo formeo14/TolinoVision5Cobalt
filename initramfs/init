@@ -19,6 +19,10 @@ log() {
 	echo "ramtest: $*" | tee -a "$LOG" >/dev/console
 }
 
+writable() {
+	/bin/busybox grep -q '^/dev/mmcblk0p4 [^ ]* [^ ]* rw[, ]' /proc/mounts
+}
+
 # Back to the stock system on its own, even when the setup below hangs. It
 # starts first and needs nothing but BusyBox itself.
 (
@@ -26,8 +30,14 @@ log() {
 	[ -e /tmp/stay ] && exit
 	log "$MINUTES minutes are up, restarting"
 	/sbin/reboot &
-	# Still here: a driver is stuck, so restart without asking the drivers.
+	# Still here: a driver is stuck, so restart without asking the drivers. Not
+	# while the book partition is writable, because that can lose files on it.
 	/bin/busybox sleep 20
+	while writable; do
+		log "not forcing the restart, the book partition is still writable"
+		echo u >/proc/sysrq-trigger
+		/bin/busybox sleep 20
+	done
 	echo b >/proc/sysrq-trigger
 ) &
 
@@ -62,18 +72,24 @@ usb() {
 }
 
 rescue() {
-	if [ -x /sbin/adbd ]; then
+	# Without its device node adbd would listen on the network instead.
+	if [ -x /sbin/adbd ] && [ -c /dev/android_adb ]; then
 		# The stock IDs without the stock storage half. Windows sees a new
 		# device in that and may ask for the driver again.
 		usb 6052 adb 0
 		(
-			while :; do
+			while [ ! -e /tmp/stopping ]; do
 				/sbin/adbd >>/tmp/adbd.log 2>&1
 				log "adbd: exit $?, starting it again"
 				sleep 10
 			done
 		) &
 		log "rescue shell: adb"
+		return
+	fi
+	# telnetd asks for no password, and its address would answer over Wi-Fi too.
+	if [ -e /lib/modules/8189fs.ko ]; then
+		log "rescue shell: NONE, with Wi-Fi in the image it needs adbd"
 		return
 	fi
 	echo 1 >/sys/class/android_usb/android0/f_rndis/wceis
@@ -100,7 +116,7 @@ rescue() {
 # Mounts the book partition, and nothing else on the eMMC. The programs still
 # come from this image; only what Cobalt saves ends up on the partition.
 storage() {
-	[ -e /etc/mount-onboard ] || return 0
+	[ -f /etc/mount-onboard ] && [ ! -L /etc/mount-onboard ] || return 0
 	partition=/sys/class/block/mmcblk0p4
 	tries=0
 	while [ ! -e $partition/dev ] && [ $tries -lt 10 ]; do
@@ -117,6 +133,7 @@ storage() {
 		log "storage: not mounted, the bind mount failed"
 		return 1
 	fi
+	[ ! -e /tmp/stopping ] || return 1
 	mknod -m 600 /dev/mmcblk0p4 b 179 4
 	if ! mount -t vfat -o noatime,utf8,shortname=mixed /dev/mmcblk0p4 /mnt/onboard; then
 		log "storage: mmcblk0p4 could not be mounted"
@@ -128,6 +145,24 @@ storage() {
 		return 1
 	fi
 	log "storage: mmcblk0p4 is /mnt/onboard"
+}
+
+# False when the partition is mounted without the programs of this image on top,
+# so that $COBALT would be whatever somebody put on the partition.
+programs_from_image() {
+	grep -q '^/dev/mmcblk0p4 /mnt/onboard ' /proc/mounts || return 0
+	grep -q " $COBALT " /proc/mounts
+}
+
+retry() {
+	tries=0
+	until "$@" >>/tmp/wifi.log 2>&1; do
+		tries=$((tries + 1))
+		if [ $tries -ge 10 ] || [ -e /tmp/stopping ]; then
+			return 1
+		fi
+		sleep 1
+	done
 }
 
 # Cobalt's settings join and leave networks through wpa_cli. The address comes
@@ -147,7 +182,11 @@ wifi() {
 		sleep 1
 		tries=$((tries + 1))
 	done
-	ifconfig wlan0 up
+	if ! retry ifconfig wlan0 up; then
+		log "wifi: wlan0 could not be switched on, see /tmp/wifi.log"
+		return 1
+	fi
+	[ ! -e /tmp/stopping ] || return 1
 	networks=${COBALT%/bin}/wpa_supplicant.conf
 	if [ ! -s "$networks" ]; then
 		{
@@ -159,7 +198,12 @@ wifi() {
 		log "wifi: wpa_supplicant did not start, see /tmp/wifi.log"
 		return 1
 	fi
-	wpa_cli -B -i wlan0 -a /sbin/wifi-event >>/tmp/wifi.log 2>&1
+	# It fails until wpa_supplicant answers. Without it nothing would ask for an
+	# address.
+	if ! retry wpa_cli -B -i wlan0 -a /sbin/wifi-event; then
+		log "wifi: wpa_cli did not start, so no address, see /tmp/wifi.log"
+		return 1
+	fi
 	# The connection may have been faster than wpa_cli.
 	if wpa_cli -i wlan0 status | grep -qx wpa_state=COMPLETED; then
 		/sbin/wifi-event wlan0 CONNECTED
@@ -180,7 +224,11 @@ log "kernel $(uname -r)"
 log "restarting in $MINUTES minutes unless /tmp/stay exists"
 rescue
 storage
-wifi &
+if programs_from_image; then
+	wifi &
+else
+	log "storage: mmcblk0p4 is mounted without the programs of this image"
+fi
 
 epdc_test --info >/tmp/info.txt 2>&1
 log "epdc_test --info: exit $?, see /tmp/info.txt"
@@ -188,12 +236,14 @@ timeout 60 epdc_test --display >/tmp/display.txt 2>&1
 shown=$?
 log "epdc_test --display: exit $shown, see /tmp/display.txt"
 
-if [ $shown -eq 0 ]; then
+if ! programs_from_image; then
+	log "cobalt: not started, its folder is the one on mmcblk0p4"
+elif [ $shown -eq 0 ]; then
 	sleep 10
 	export COBALT_STANDALONE=1 COBALT_DEVICE=vision5
 	export KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION
 	run=1
-	while [ $run -le 5 ]; do
+	while [ $run -le 5 ] && [ ! -e /tmp/stopping ]; do
 		log "cobalt: start $run of 5"
 		$COBALT/kobod --present $COBALT/kobo-launcher >>/tmp/cobalt.log 2>&1
 		log "cobalt: exit $?, see /tmp/cobalt.log"

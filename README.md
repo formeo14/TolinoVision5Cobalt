@@ -49,7 +49,8 @@ fastboot boot vision5-ramtest.img
   Without it there is no Wi-Fi. Never publish an image that contains it.
 - `--adbd-from` takes a boot image whose `adbd` keeps root. Without it the
   reader appears as a USB network adapter and offers `telnet 192.168.7.2`.
-  That shell has no password, but it only listens on the USB cable.
+  That shell has no password, so an image with `--wifi-module` never starts it
+  and has a rescue shell only with `--adbd-from`.
   With `adbd`, Windows may ask for the ADB driver again, because the empty
   storage drive of the stock system is gone.
 - By default the image creates no device node for the internal storage or raw
@@ -72,6 +73,9 @@ a computer shows over USB, so back up your books first.
 - Cobalt saves in `.adds/cobalt` on it. The programs still come from the image.
   To go back, delete that folder.
 - Wi-Fi passwords are saved there as **plain text** in `wpa_supplicant.conf`.
+- `poweroff` and `reboot` first stop everything that uses the partition and
+  unmount it or make it read-only. If neither works they give up and say so in
+  `/tmp/ramtest.log`, because a forced restart could lose files.
 
 ### Wi-Fi
 

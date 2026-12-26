@@ -290,7 +290,7 @@ index da9d0d6..53c843b 100644
          let region = request.applied.region;
          format!(
 diff --git a/crates/kobo-hal/src/frontlight.rs b/crates/kobo-hal/src/frontlight.rs
-index 150c81f..677786c 100644
+index 150c81f..6981f88 100644
 --- a/crates/kobo-hal/src/frontlight.rs
 +++ b/crates/kobo-hal/src/frontlight.rs
 @@ -86,6 +86,14 @@
@@ -433,7 +433,19 @@ index 150c81f..677786c 100644
                          Ok(())
                      } else {
                          Err(io::Error::other("front light warmth was not restored"))
-@@ -433,7 +474,7 @@ fn to_raw(percent: u8, maximum: u32) -> u32 {
+@@ -381,6 +422,11 @@ fn find_control(backlights: &Path, layout: LightLayout) -> Option<PathBuf> {
+         .filter(|path| path.join("brightness").is_file() && path.join("max_brightness").is_file())
+         .collect::<Vec<_>>();
+     candidates.sort();
++    // The others beside a split light refuse the level or set one bank of it,
++    // so without its own control there is no light to offer.
++    if layout == LightLayout::Split {
++        return candidates.into_iter().find(|path| is_split(path));
++    }
+     let preferred = candidates
+         .iter()
+         .position(|path| {
+@@ -433,7 +479,7 @@ fn to_raw(percent: u8, maximum: u32) -> u32 {
  
  #[cfg(test)]
  mod tests {
@@ -442,7 +454,7 @@ index 150c81f..677786c 100644
      use std::fs;
      use std::path::Path;
  
-@@ -468,6 +509,40 @@ mod tests {
+@@ -468,6 +514,51 @@ mod tests {
          path
      }
  
@@ -477,6 +489,17 @@ index 150c81f..677786c 100644
 +        light.restore().unwrap();
 +        assert_eq!(level(SPLIT_PREFERRED), Some(15));
 +        assert_eq!(level("lm3630a_led"), Some(0));
++        fs::remove_dir_all(root).unwrap();
++    }
++
++    #[test]
++    fn the_vision_5_has_no_light_without_the_control_that_has_a_driver() {
++        let root = scratch("vision-5-missing");
++        vision5_lights(&root);
++        fs::remove_dir_all(root.join(SPLIT_PREFERRED)).unwrap();
++        control(&root, "mxc_msp430.0", "42", "100");
++        assert!(find_control(&root, super::LightLayout::Split).is_none());
++        assert!(Frontlight::open_in_layout(&root, super::LightLayout::Split).is_none());
 +        fs::remove_dir_all(root).unwrap();
 +    }
 +
@@ -1211,6 +1234,216 @@ index f6b8c12..9b5463e 100644
      if let Some(family) = UnsupportedFamily::from_compatible(compatible) {
          return Err(family.reason().to_owned());
      }
+diff --git a/crates/kobo-profile/src/vision5.rs b/crates/kobo-profile/src/vision5.rs
+new file mode 100644
+index 0000000..a0cf59c
+--- /dev/null
++++ b/crates/kobo-profile/src/vision5.rs
+@@ -0,0 +1,204 @@
++//! The Tolino Vision 5 (E70K00), whose stock kernel has no device tree.
++//!
++//! Linux 3.0.35 on the i.MX6 `SoloLite` describes this board through the boot
++//! command line and `/proc/cpuinfo` instead. The probe reads both and names
++//! the board with [`COMPATIBLE`], a token no device tree carries, so a mainline
++//! kernel's `fsl,imx6sl` still meets the refusal it always has.
++//!
++//! The numbers were read off a stock 16.2.0 reader on 2026-12-26. Its colour
++//! bitfields, visual and memory length were not captured, so the bitfields are
++//! checked against the format rather than recorded, and the profile stays
++//! provisional.
++
++use crate::{FramebufferSnapshot, Warmth};
++
++/// The compatible token the probe gives this board.
++pub const COMPATIBLE: &str = "tolino,vision5-e70k00";
++/// The model name the probe gives this board.
++pub const MODEL: &str = "Tolino Vision 5";
++/// The product id `FBInk`'s tables give a Vision 5 running Kobo software. No
++/// version file from one has been seen.
++pub const DEVICE_CODE: u16 = 684;
++/// The board token on the kernel command line.
++pub const BOARD_ARGUMENT: &str = "androidboot.hardware=E70K00";
++/// What `/proc/cpuinfo` calls the processor.
++pub const PROCESSOR: &str = "i.MX 6SoloLite";
++
++pub const WIDTH: u32 = 1264;
++pub const HEIGHT: u32 = 1680;
++pub const STRIDE: u32 = 2560;
++pub const BITS_PER_PIXEL: u32 = 16;
++
++/// 0 is the amber end. Inferred from the board file, which puts the warm lamps
++/// on bank A, and from bank A being the lit one while `color` read 0.
++pub const WARMTH: Warmth = Warmth::Balance {
++    warmest_at_zero: true,
++};
++
++/// Whether a kernel without a device tree is running on this board.
++///
++/// Both sources have to agree. `named_by_owner` stands in for the command line
++/// alone, for a RAM image booted with a different one.
++#[must_use]
++pub fn is_vision5(command_line: &str, processor: &str, named_by_owner: bool) -> bool {
++    let named = named_by_owner
++        || command_line
++            .split_ascii_whitespace()
++            .any(|argument| argument == BOARD_ARGUMENT);
++    named && processor.contains(PROCESSOR)
++}
++
++/// Whether the framebuffer packs opaque 5-6-5 pixels with red on top.
++#[must_use]
++pub fn is_rgb565(framebuffer: &FramebufferSnapshot) -> bool {
++    let field = |field: crate::Bitfield| (field.offset, field.length, field.msb_right);
++    framebuffer.bits_per_pixel == BITS_PER_PIXEL
++        && field(framebuffer.red) == (11, 5, 0)
++        && field(framebuffer.green) == (5, 6, 0)
++        && field(framebuffer.blue) == (0, 5, 0)
++        && framebuffer.alpha.length == 0
++}
++
++/// Refuses a framebuffer that is not the one this board was read with.
++///
++/// # Errors
++///
++/// Names the geometry found when it differs.
++pub fn check_framebuffer(framebuffer: &FramebufferSnapshot) -> Result<(), String> {
++    let found = (
++        framebuffer.width,
++        framebuffer.height,
++        framebuffer.stride,
++        framebuffer.x_offset,
++        framebuffer.y_offset,
++        framebuffer.rotation,
++    );
++    if found == (WIDTH, HEIGHT, STRIDE, 0, 0, 0) && is_rgb565(framebuffer) {
++        Ok(())
++    } else {
++        Err(format!(
++            "the framebuffer is not the Tolino Vision 5's: {framebuffer:?}"
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{is_rgb565, is_vision5, COMPATIBLE, MODEL};
++    use crate::provisional::profile_from_probe;
++    use crate::{
++        Bitfield, DeviceSnapshot, FramebufferController, FramebufferSnapshot, IdentitySnapshot,
++        LightLayout, TouchSnapshot, TouchTransform, Warmth, WRITE_EVIDENCE_PENDING,
++    };
++
++    const COMMAND_LINE: &str = "console=ttymxc0,115200 init=/init \
++        androidboot.hardware=E70K00 video=mxcepdcfb:E060SCM,bpp=16";
++    const CPUINFO: &str = "Processor\t: ARMv7 Processor rev 10 (v7l)\n\
++        Hardware\t: Freescale i.MX 6SoloLite NTX Board\n";
++
++    fn field(offset: u32, length: u32) -> Bitfield {
++        Bitfield {
++            offset,
++            length,
++            msb_right: 0,
++        }
++    }
++
++    fn snapshot() -> DeviceSnapshot {
++        DeviceSnapshot {
++            compatible: vec![COMPATIBLE.to_owned()],
++            model: Some(MODEL.to_owned()),
++            framebuffer: Some(FramebufferSnapshot {
++                id: "mxc_epdc_fb".to_owned(),
++                width: 1264,
++                height: 1680,
++                virtual_width: 1280,
++                virtual_height: 5376,
++                x_offset: 0,
++                y_offset: 0,
++                bits_per_pixel: 16,
++                grayscale: 0,
++                stride: 2560,
++                memory_length: 13_762_560,
++                kind: 0,
++                visual: 2,
++                rotation: 0,
++                red: field(11, 5),
++                green: field(5, 6),
++                blue: field(0, 5),
++                alpha: field(0, 0),
++            }),
++            touch: Some(TouchSnapshot {
++                path: "/dev/input/event1".to_owned(),
++                name: "cyttsp5_mt".to_owned(),
++                x_min: 0,
++                x_max: 1263,
++                y_min: 0,
++                y_max: 1679,
++            }),
++            identity: IdentitySnapshot {
++                serial_prefix: Some("E70K".into()),
++                firmware_version: Some("4.38.0".into()),
++                kernel_release: Some("3.0.35-gd4fd989-dirty".into()),
++                device_code: Some(super::DEVICE_CODE),
++            },
++        }
++    }
++
++    #[test]
++    fn the_board_needs_both_the_command_line_and_the_processor() {
++        assert!(is_vision5(COMMAND_LINE, CPUINFO, false));
++        assert!(!is_vision5("androidboot.hardware=E70K001", CPUINFO, false));
++        assert!(!is_vision5(COMMAND_LINE, "Hardware : i.MX 6SoloX", false));
++        assert!(is_vision5("console=ttymxc0", CPUINFO, true));
++        assert!(!is_vision5(COMMAND_LINE, "Hardware : i.MX 6SoloX", true));
++    }
++
++    #[test]
++    fn the_stock_kernel_gets_the_64_byte_interface_and_its_own_light() {
++        let snapshot = snapshot();
++        let profile = profile_from_probe(&snapshot, TouchTransform::Direct).expect("derivable");
++        assert_eq!(
++            profile.framebuffer_controller,
++            FramebufferController::MxcfbV1
++        );
++        assert_eq!(profile.pixels_per_inch, 300);
++        assert_eq!(profile.front_light, LightLayout::Split);
++        assert_eq!(
++            profile.warmth,
++            Warmth::Balance {
++                warmest_at_zero: true
++            }
++        );
++        let report = profile.validate(&snapshot);
++        assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
++        assert_eq!(
++            report.write_blockers,
++            vec![WRITE_EVIDENCE_PENDING.to_owned()]
++        );
++    }
++
++    #[test]
++    fn another_framebuffer_under_the_same_name_is_refused() {
++        let refuse = |change: fn(&mut FramebufferSnapshot)| {
++            let mut snapshot = snapshot();
++            change(snapshot.framebuffer.as_mut().expect("present"));
++            assert!(profile_from_probe(&snapshot, TouchTransform::Direct).is_err());
++        };
++        refuse(|framebuffer| framebuffer.width = 1072);
++        refuse(|framebuffer| framebuffer.stride = 2528);
++        refuse(|framebuffer| framebuffer.y_offset = 1680);
++        refuse(|framebuffer| framebuffer.rotation = 1);
++        refuse(|framebuffer| framebuffer.bits_per_pixel = 32);
++        refuse(|framebuffer| framebuffer.red = field(0, 5));
++        refuse(|framebuffer| framebuffer.id = "hwtcon".to_owned());
++    }
++
++    #[test]
++    fn only_opaque_565_pixels_count() {
++        let mut framebuffer = snapshot().framebuffer.expect("present");
++        assert!(is_rgb565(&framebuffer));
++        framebuffer.alpha = field(15, 1);
++        assert!(!is_rgb565(&framebuffer));
++    }
++}
 diff --git a/crates/kobod/src/autoupdate.rs b/crates/kobod/src/autoupdate.rs
 index 3ea407d..097d12a 100644
 --- a/crates/kobod/src/autoupdate.rs
@@ -1237,7 +1470,7 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..ac84f37 100644
+index 41744b0..42a801f 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
 @@ -1659,8 +1659,16 @@ pub fn present(
@@ -1342,6 +1575,42 @@ index 41744b0..ac84f37 100644
              let sandbox = kobo_abi::sandbox::Sandbox::new(&root, identity_slot)
                  .map_err(|error| format!("prepare application sandbox: {error}"))?;
              Ok(Self {
+@@ -11878,13 +11914,28 @@ impl Painter {
+             let y = usize::try_from(update.region.y).map_err(|_| out_of_surface())?;
+             let width = usize::try_from(update.region.width).map_err(|_| out_of_surface())?;
+             let height = usize::try_from(update.region.height).map_err(|_| out_of_surface())?;
+-            let mut gray = Vec::with_capacity(width.saturating_mul(height));
+-            for row in 0..height {
+-                let start = (y + row) * surface.width + x;
+-                let end = start + width;
+-                gray.extend_from_slice(surface.pixels.get(start..end).ok_or_else(out_of_surface)?);
+-            }
+-            RegionSnapshot::from_grayscale(display.geometry(), region, &gray)
++            // Full-width rows already lie one after the other, so only a
++            // narrower region has to be packed into a copy first.
++            let mut packed = Vec::new();
++            let gray = if x == 0 && width == surface.width {
++                let start = y.checked_mul(width).ok_or_else(out_of_surface)?;
++                let end = height
++                    .checked_mul(width)
++                    .and_then(|length| start.checked_add(length))
++                    .ok_or_else(out_of_surface)?;
++                surface.pixels.get(start..end).ok_or_else(out_of_surface)?
++            } else {
++                packed.reserve(width.saturating_mul(height));
++                for row in 0..height {
++                    let start = (y + row) * surface.width + x;
++                    let end = start + width;
++                    packed.extend_from_slice(
++                        surface.pixels.get(start..end).ok_or_else(out_of_surface)?,
++                    );
++                }
++                packed.as_slice()
++            };
++            RegionSnapshot::from_grayscale(display.geometry(), region, gray)
+         }
+         .map_err(|error| format!("prepare the frame: {error}"))?;
+         let converted = started.elapsed();
 diff --git a/crates/kobod/src/main.rs b/crates/kobod/src/main.rs
 index 64299ad..b489c40 100644
 --- a/crates/kobod/src/main.rs

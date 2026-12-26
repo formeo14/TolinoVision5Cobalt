@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Combine the stock kernel with the test initramfs for `fastboot boot`.
+"""Combine the stock kernel with a RAM test or permanent boot initramfs.
 
 Runs on the owner's computer, because the stock boot image, its adbd and the
 Wi-Fi module are Rakuten's and cannot be published. Everything but the ramdisk is copied from
@@ -24,12 +24,15 @@ ADDRESSES = (0x80808000, 0x81800000, 0x80800100)
 # to 0x81800000, so 128 MiB is what stays clear of the download.
 DOWNLOAD_LIMIT = 0x16000000
 RAM_LIMIT = 128 << 20
+# Exact capacity of the Vision 5 boot partition, including all page padding.
+P1_LIMIT = 12224 * 512
 # The reader has 467 MB, and the unpacked files stay in it.
 UNPACKED_LIMIT = 256 << 20
 # What the stock 16.2.0 kernel reports, and so all a module may be built for.
 VERMAGIC = b"vermagic=3.0.35-gd4fd989-dirty "
-# /init mounts the book partition only when this file exists.
+# Only these locally added markers authorize mounting the book partition.
 STORAGE_MARKER = "etc/mount-onboard"
+PERMANENT_MARKER = "etc/permanent-boot"
 # Android's empty property area: bytes used, serial, magic and version. adbd
 # reads its properties from here and crashes on the first one without it.
 PROPERTIES = struct.pack("<4I", 0, 0, 0x504F5250, 0xFC6ED0AB).ljust(4096, b"\0")
@@ -131,8 +134,9 @@ def check_initramfs(ramdisk, source):
             sys.exit(f"{source} contains the block device {name}")
         raw_parts = [p for p in name.split("/") if p and p != "."]
         # Of any type and in any folder, because /etc could be a link to it.
-        if raw_parts[-1:] == [posixpath.basename(STORAGE_MARKER)]:
-            sys.exit(f"{source} already mounts storage; only --enable-storage may ask for that")
+        if raw_parts and raw_parts[-1] in (posixpath.basename(STORAGE_MARKER),
+                                           posixpath.basename(PERMANENT_MARKER)):
+            sys.exit(f"{source} already mounts storage; use --enable-storage or --permanent instead")
         if any(p == ".." for p in raw_parts):
             continue
         path = "/" + "/".join(raw_parts)
@@ -184,7 +188,7 @@ def check_module(module):
         sys.exit("the Wi-Fi module was not built for the stock 16.2.0 kernel")
 
 
-def additions(adbd, wifi_module, storage):
+def additions(adbd, wifi_module, storage, permanent=False):
     """What stays out of the published initramfs, as mkcpio entries."""
     def directory(path):
         return path, stat.S_IFDIR | 0o755, b"", (0, 0)
@@ -199,24 +203,32 @@ def additions(adbd, wifi_module, storage):
         check_module(wifi_module)
         entries += [directory("lib"), directory("lib/modules"),
                     file("lib/modules/8189fs.ko", 0o644, wifi_module)]
-    if storage:
-        entries += [directory("etc"), file(STORAGE_MARKER, 0o644, b"")]
+    if permanent or storage:
+        marker = PERMANENT_MARKER if permanent else STORAGE_MARKER
+        entries += [directory("etc"), file(marker, 0o644, b"")]
     return entries
 
 
-def build(stock, initramfs, adbd=None, allow_unknown_stock=False, wifi_module=None, storage=False):
+def build(stock, initramfs, adbd=None, allow_unknown_stock=False, wifi_module=None,
+          storage=False, permanent=False):
+    if permanent and not adbd:
+        sys.exit("--permanent requires --adbd-from for USB rescue")
+    if permanent and wifi_module is not None:
+        sys.exit("with --permanent put 8189fs.ko beside the payload instead of using --wifi-module")
     check_stock(stock, allow_unknown_stock)
     fields, kernel, _ = read_image(stock)
     page = fields[8]
     ramdisk = pathlib.Path(initramfs).read_bytes()
     check_initramfs(ramdisk, initramfs)
-    added = additions(adbd, wifi_module, storage)
+    added = additions(adbd, wifi_module, storage, permanent)
     if added:
         # The kernel unpacks archives placed one after the other.
         ramdisk = pad(ramdisk, 4) + mkcpio.pack(added)
     fields[3] = len(ramdisk)
     fields[13] = image_id(kernel, ramdisk)
     image = pad(HEADER.pack(*fields), page) + pad(kernel, page) + pad(ramdisk, page)
+    if permanent and len(image) > P1_LIMIT:
+        sys.exit(f"image has {len(image)} bytes, mmcblk0p1 holds only {P1_LIMIT}")
     check_size(len(image))
     return image
 
@@ -224,7 +236,10 @@ def build(stock, initramfs, adbd=None, allow_unknown_stock=False, wifi_module=No
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stock", required=True, help="stock 16.2.0 boot image")
-    parser.add_argument("--initramfs", required=True, help="vision5-ramtest-initramfs.cpio.gz")
+    parser.add_argument("--initramfs", required=True,
+                        help="vision5-ramtest-initramfs.cpio.gz or vision5-boot-initramfs.cpio.gz")
+    parser.add_argument("--permanent", action="store_true",
+                        help="require USB adb, load from the book partition and enforce the boot size limit")
     parser.add_argument("--adbd-from", help="boot image whose adbd keeps root; USB then offers adb")
     parser.add_argument("--wifi-module", help="8189fs.ko of the stock 16.2.0 system")
     parser.add_argument("--enable-storage", action="store_true",
@@ -240,7 +255,7 @@ def main():
         adbd = extract(read_image(options.adbd_from)[2], "sbin/adbd")
     module = pathlib.Path(options.wifi_module).read_bytes() if options.wifi_module else None
     image = build(options.stock, options.initramfs, adbd, options.allow_unknown_stock,
-                  module, options.enable_storage)
+                  module, options.enable_storage, options.permanent)
     pathlib.Path(options.output).write_bytes(image)
     print(f"stock image: {'the known 16.2.0 image' if known else 'NOT the known 16.2.0 image'}")
     rescue = "telnet over USB network (192.168.7.2)"
@@ -250,10 +265,16 @@ def main():
         # telnet has no password, so /init keeps it off an image with Wi-Fi.
         rescue = "NONE, an image with Wi-Fi needs --adbd-from for it"
     print(f"rescue access: {rescue}")
-    print(f"Wi-Fi: {'8189fs.ko' if module else 'no module, so off'}")
-    print(f"storage: {'/dev/mmcblk0p4, read and write' if options.enable_storage else 'not mounted'}")
+    if options.permanent:
+        print("storage: /dev/mmcblk0p4, read and write")
+        print("system and Wi-Fi: .adds/cobalt/vision5-system-payload.tar.gz and .adds/cobalt/8189fs.ko")
+        print(f"mmcblk0p1: {P1_LIMIT - len(image)} bytes spare")
+    else:
+        print(f"Wi-Fi: {'8189fs.ko' if module else 'no module, so off'}")
+        print(f"storage: {'/dev/mmcblk0p4, read and write' if options.enable_storage else 'not mounted'}")
     print(f"{options.output}: {len(image)} bytes, sha256 {hashlib.sha256(image).hexdigest()}")
-    print("start it from RAM only: fastboot boot " + options.output)
+    if not options.permanent:
+        print("start it from RAM only: fastboot boot " + options.output)
 
 
 if __name__ == "__main__":

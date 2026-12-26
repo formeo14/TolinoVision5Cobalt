@@ -1,8 +1,9 @@
 # Cobalt on the Tolino Vision 5
 
 Builds [Cobalt](https://github.com/BandarLabs/Cobalt) (commit `0f54a59`) for
-the Tolino Vision 5 (E70K00) with its stock 3.0.35 kernel, and packs it into a
-RAM image that runs without changing the reader.
+the Tolino Vision 5 (E70K00) with its stock 3.0.35 kernel. Choose a temporary
+RAM test or a small permanent boot image with a separate system archive.
+Both default to Launcher, Settings, Books, Panels and App Store.
 
 The first image started from RAM on a reader: display, touch, battery, Settings,
 Terminal, Tic-Tac-Toe and Books worked. The front light, `adb`, Wi-Fi and
@@ -15,6 +16,8 @@ marked.
 | Artifact | What it is |
 | --- | --- |
 | `vision5-ramtest-initramfs.cpio.gz` | BusyBox, `epdc_test`, Cobalt, Wi-Fi tools and a USB rescue shell |
+| `vision5-boot-initramfs.cpio.gz` | BusyBox and startup files for permanent boot |
+| `vision5-system-payload.tar.gz` | Cobalt, the five default apps, Wi-Fi tools and CA certificates |
 | `cobalt-vision5-armv7.tar.gz` | `kobod`, the launcher and all built-in apps, static ARMv7 |
 | `epdc_test` | static display, touch and key test |
 | `mxcfb_shim.so` | `LD_PRELOAD` library that translates Nickel's display requests |
@@ -95,6 +98,40 @@ Please note down these results, because the port still guesses at them:
 cat /tmp/info.txt        # memory length, bitfields, visual
 epdc_test --events 30    # press each page button, tap each corner
 ```
+
+## Permanent boot
+
+This mode is untested on hardware. Keep a verified backup of the original
+boot partition and your books off the reader. Confirm that you can reach the
+bootloader independently of Cobalt before replacing the boot image.
+
+Use the small initramfs and the matching payload from the same build. The
+image builder requires a root-capable `adbd` for USB rescue and refuses a
+padded image larger than the 6,258,688 bytes available on `mmcblk0p1`.
+
+```sh
+python3 make-ram-image.py --permanent --stock stock-boot.img \
+    --initramfs vision5-boot-initramfs.cpio.gz \
+    --adbd-from rooted-boot.img --output vision5-boot.img
+```
+
+Place `vision5-system-payload.tar.gz` and the stock 16.2.0 `8189fs.ko` in
+`.adds/cobalt/` on the book partition. Verify the archive against
+`SHA256SUMS`. Anyone who can replace these files can run code as root on
+the next boot. The USB rescue shell also grants root access.
+
+Test the image from RAM first with `fastboot boot vision5-boot.img`. It starts
+USB rescue, checks the book partition geometry and unpacks the archive into
+`/tmp/sys` on a 192 MiB tmpfs. The programs run from there. Settings, books
+and plain-text Wi-Fi credentials persist on the book partition. There is no
+display test, ten-second delay or timed restart. If mounting or unpacking
+fails, check `/tmp/ramtest.log` over USB, repair the files and reboot.
+
+For permanent use, only the boot partition needs replacing with
+`vision5-boot.img`. To restore the stock boot partition, use
+`fastboot flash boot original-boot-backup.img` with your verified backup.
+Restoring boot leaves the files on the book partition in place. Preserve
+any existing data in `.adds/cobalt/` before removing the added files.
 
 ## The patch
 

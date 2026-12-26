@@ -1,9 +1,7 @@
 #!/bin/busybox sh
-# PID 1 of the Vision 5 RAM test. It makes nodes for the few character devices
-# listed in make_nodes and never opens /dev/watchdog, whose timer cannot be
-# stopped again. Neither the eMMC nor the raw memory has a device node here.
-# Only make-ram-image.py --enable-storage changes that, and only for the book
-# partition: see storage.
+# PID 1 for the Vision 5. Never open /dev/watchdog: its timer cannot be
+# stopped again. Only the local storage and permanent boot markers enable
+# the book partition. No other block device gets a node.
 
 # proc first: the installer finds its own path through /proc/self/exe.
 /bin/busybox mount -t proc proc /proc
@@ -16,6 +14,10 @@ LOG=/tmp/ramtest.log
 COBALT=/mnt/onboard/.adds/cobalt/bin
 USB_ADDRESS=192.168.7.2
 MINUTES=60
+permanent=false
+if [ -f /etc/permanent-boot ] && [ ! -L /etc/permanent-boot ]; then
+	permanent=true
+fi
 
 log() {
 	echo "ramtest: $*" | tee -a "$LOG" >/dev/console
@@ -27,7 +29,7 @@ writable() {
 
 # Back to the stock system on its own, even when the setup below hangs. It
 # starts first and needs nothing but BusyBox itself.
-(
+restart_timer() {
 	/bin/busybox sleep $((MINUTES * 60))
 	[ -e /tmp/stay ] && exit
 	log "$MINUTES minutes are up, restarting"
@@ -41,7 +43,10 @@ writable() {
 		/bin/busybox sleep 20
 	done
 	echo b >/proc/sysrq-trigger
-) &
+}
+if ! $permanent; then
+	restart_timer &
+fi
 
 make_nodes() {
 	for entry in /sys/dev/char/*; do
@@ -90,8 +95,8 @@ rescue() {
 		return
 	fi
 	# telnetd asks for no password, and its address would answer over Wi-Fi too.
-	if [ -e /lib/modules/8189fs.ko ]; then
-		log "rescue shell: NONE, with Wi-Fi in the image it needs adbd"
+	if $permanent || [ -e /lib/modules/8189fs.ko ]; then
+		log "rescue shell: NONE, Wi-Fi requires adbd and /dev/android_adb"
 		return
 	fi
 	echo 1 >/sys/class/android_usb/android0/f_rndis/wceis
@@ -115,10 +120,46 @@ rescue() {
 	log "rescue shell: FAILED, no USB network interface appeared"
 }
 
-# Mounts the book partition, and nothing else on the eMMC. The programs still
-# come from this image; only what Cobalt saves ends up on the partition.
+# The permanent system runs from tmpfs. Leave the book partition available
+# for repair over USB even if the archive is missing or incomplete.
+unpack_system() {
+	payload=${COBALT%/bin}/vision5-system-payload.tar.gz
+	certs=/etc/ssl/certs/ca-certificates.crt
+	if [ ! -s "$payload" ]; then
+		log "system: missing or empty $payload"
+		return 1
+	fi
+	# Extract only the expected files, even if given a full Cobalt archive.
+	set -- bin/wpa_supplicant bin/wpa_cli cobalt/bin/kobod cobalt/bin/kobo-launcher \
+		cobalt/bin/kobo-settings cobalt/bin/kobo-books cobalt/bin/kobo-panels cobalt/bin/kobo-store
+	if ! mkdir /tmp/sys || ! tar -xzf "$payload" -C /tmp/sys "$@" "${certs#/}"; then
+		log "system: could not unpack $payload into /tmp/sys"
+		return 1
+	fi
+	for program in "$@"; do
+		file=/tmp/sys/$program
+		if [ ! -f "$file" ] || [ -L "$file" ] || [ ! -s "$file" ] || [ ! -x "$file" ]; then
+			log "system: invalid or non-executable $program"
+			return 1
+		fi
+	done
+	if [ ! -f "/tmp/sys$certs" ] || [ -L "/tmp/sys$certs" ] || [ ! -s "/tmp/sys$certs" ]; then
+		log "system: invalid or empty $certs"
+		return 1
+	fi
+	# Cobalt probes /bin/wpa_cli by absolute path.
+	if ! ln -s /tmp/sys/bin/wpa_cli /bin/wpa_cli ||
+		! ln -s /tmp/sys/bin/wpa_supplicant /bin/wpa_supplicant ||
+		! ln -s "/tmp/sys$certs" "$certs"; then
+		log "system: could not link Wi-Fi tools or certificates"
+		return 1
+	fi
+}
+
 storage() {
-	[ -f /etc/mount-onboard ] && [ ! -L /etc/mount-onboard ] || return 0
+	if ! $permanent; then
+		[ -f /etc/mount-onboard ] && [ ! -L /etc/mount-onboard ] || return 0
+	fi
 	partition=/sys/class/block/mmcblk0p4
 	tries=0
 	while [ ! -e $partition/dev ] && [ $tries -lt 10 ]; do
@@ -130,22 +171,34 @@ storage() {
 		log "storage: not mounted, mmcblk0p4 is not the known one: $found"
 		return 1
 	fi
-	# Linux 3.0.35 cannot bind from rootfs. Keep the originals available
-	# for a RAM-only boot if copying or mounting the book partition fails.
-	if ! grep -Fq ' /tmp tmpfs ' /proc/mounts ||
-		! mkdir /tmp/cobalt-bin ||
-		! cp -a "$COBALT/." /tmp/cobalt-bin; then
-		log "storage: not mounted, could not copy Cobalt to tmpfs"
+	if ! grep -Fq ' /tmp tmpfs ' /proc/mounts; then
+		log "storage: /tmp is not mounted as tmpfs"
 		return 1
 	fi
+	# Linux 3.0.35 cannot bind from rootfs. Keep the originals available
+	# for a RAM-only boot if copying or mounting the book partition fails.
+	programs=/tmp/cobalt-bin
+	if ! $permanent; then
+		if ! mkdir "$programs" || ! cp -a "$COBALT/." "$programs"; then
+			log "storage: not mounted, could not copy Cobalt to tmpfs"
+			return 1
+		fi
+	fi
 	[ ! -e /tmp/stopping ] || return 1
-	mknod -m 600 /dev/mmcblk0p4 b 179 4
+	if ! mknod -m 600 /dev/mmcblk0p4 b 179 4; then
+		log "storage: could not create /dev/mmcblk0p4"
+		return 1
+	fi
 	if ! mount -t vfat -o noatime,utf8,shortname=mixed /dev/mmcblk0p4 /mnt/onboard; then
 		log "storage: mmcblk0p4 could not be mounted"
 		return 1
 	fi
+	if $permanent; then
+		unpack_system || return 1
+		programs=/tmp/sys/cobalt/bin
+	fi
 	if ! mkdir -p "$COBALT" ||
-		! mount --bind /tmp/cobalt-bin "$COBALT" ||
+		! mount --bind "$programs" "$COBALT" ||
 		! grep -Fq " $COBALT tmpfs " /proc/mounts; then
 		log "storage: could not bind the programs from tmpfs"
 		if grep -Fq " $COBALT " /proc/mounts; then
@@ -178,9 +231,17 @@ retry() {
 # Cobalt's settings join and leave networks through wpa_cli. The address comes
 # from wifi-event, which wpa_cli starts on every change.
 wifi() {
-	[ -e /lib/modules/8189fs.ko ] || return 0
-	if ! insmod /lib/modules/8189fs.ko ifname=wlan0 if2name=p2p0; then
-		log "wifi: the module did not load"
+	module=/lib/modules/8189fs.ko
+	if $permanent; then
+		module=${COBALT%/bin}/8189fs.ko
+		if [ ! -s "$module" ]; then
+			log "wifi: missing or empty $module"
+			return 1
+		fi
+	fi
+	[ -e "$module" ] || return 0
+	if ! insmod "$module" ifname=wlan0 if2name=p2p0; then
+		log "wifi: $module did not load"
 		return 1
 	fi
 	tries=0
@@ -194,7 +255,9 @@ wifi() {
 	done
 	# This driver can ignore if2name. Cobalt ignores Wi-Fi Direct interfaces
 	# named p2p*, but two wlan interfaces would make the radio ambiguous.
-	ip link set wlan1 name p2p0 2>/dev/null || true
+	if [ -e /sys/class/net/wlan1 ] && ! ip link set wlan1 name p2p0; then
+		log "wifi: could not rename wlan1 to p2p0"
+	fi
 	wifi_connect &
 }
 
@@ -228,35 +291,7 @@ wifi_connect() {
 	log "wifi: wlan0 is ready"
 }
 
-mount -t sysfs sysfs /sys
-make_nodes
-mkdir -p /dev/pts
-mount -t devpts devpts /dev/pts
-mount -t tmpfs -o mode=1777,size=128m tmpfs /tmp
-ifconfig lo 127.0.0.1 up
-echo on >/sys/power/state
-echo ramtest >/sys/power/wake_lock
-
-log "kernel $(uname -r)"
-log "restarting in $MINUTES minutes unless /tmp/stay exists"
-rescue
-storage
-if programs_from_image; then
-	wifi
-else
-	log "storage: mmcblk0p4 is mounted without the programs of this image"
-fi
-
-epdc_test --info >/tmp/info.txt 2>&1
-log "epdc_test --info: exit $?, see /tmp/info.txt"
-timeout 60 epdc_test --display >/tmp/display.txt 2>&1
-shown=$?
-log "epdc_test --display: exit $shown, see /tmp/display.txt"
-
-if ! programs_from_image; then
-	log "cobalt: not started, its folder is the one on mmcblk0p4"
-elif [ $shown -eq 0 ]; then
-	sleep 10
+start_cobalt() {
 	export COBALT_STANDALONE=1 COBALT_DEVICE=vision5
 	export KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION
 	run=1
@@ -267,8 +302,49 @@ elif [ $shown -eq 0 ]; then
 		run=$((run + 1))
 		sleep 3
 	done
+}
+
+mount -t sysfs sysfs /sys
+make_nodes
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777,size=192m tmpfs /tmp
+ifconfig lo 127.0.0.1 up
+echo on >/sys/power/state
+echo ramtest >/sys/power/wake_lock
+
+log "kernel $(uname -r)"
+rescue
+if $permanent; then
+	if storage 2>>"$LOG"; then
+		wifi 2>>"$LOG"
+		start_cobalt
+	else
+		log "system: staying in USB rescue mode"
+	fi
 else
-	log "cobalt: not started, the display test failed"
+	log "restarting in $MINUTES minutes unless /tmp/stay exists"
+	storage 2>>"$LOG"
+	if programs_from_image; then
+		wifi
+	else
+		log "storage: mmcblk0p4 is mounted without the programs of this image"
+	fi
+
+	epdc_test --info >/tmp/info.txt 2>&1
+	log "epdc_test --info: exit $?, see /tmp/info.txt"
+	timeout 60 epdc_test --display >/tmp/display.txt 2>&1
+	shown=$?
+	log "epdc_test --display: exit $shown, see /tmp/display.txt"
+
+	if ! programs_from_image; then
+		log "cobalt: not started, its folder is the one on mmcblk0p4"
+	elif [ $shown -eq 0 ]; then
+		sleep 10
+		start_cobalt
+	else
+		log "cobalt: not started, the display test failed"
+	fi
 fi
 
 while :; do

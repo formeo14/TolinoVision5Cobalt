@@ -30,11 +30,11 @@ def regular(path, data, mode=0o755):
     return (path, stat.S_IFREG | mode, data, (0, 0))
 
 
-def stock_image(ramdisk, name=b"ntx_6sl"):
-    fields = [b"ANDROID!", len(KERNEL), 0x80808000, len(ramdisk), 0x81800000, 0, 0x81700000,
+def stock_image(ramdisk, name=b"ntx_6sl", kernel=KERNEL):
+    fields = [b"ANDROID!", len(kernel), 0x80808000, len(ramdisk), 0x81800000, 0, 0x81700000,
               0x80800100, 2048, 0, 0, name, b"init=/init",
-              ram.image_id(KERNEL, ramdisk), b""]
-    return ram.pad(ram.HEADER.pack(*fields), 2048) + ram.pad(KERNEL, 2048) + ram.pad(ramdisk, 2048)
+              ram.image_id(kernel, ramdisk), b""]
+    return ram.pad(ram.HEADER.pack(*fields), 2048) + ram.pad(kernel, 2048) + ram.pad(ramdisk, 2048)
 
 
 class ImageTest(unittest.TestCase):
@@ -169,6 +169,47 @@ class ImageTest(unittest.TestCase):
         self.assertEqual(ram.extract(ramdisk, "lib/modules/8189fs.ko"), MODULE)
         self.assertEqual(ram.extract(ramdisk, "etc/mount-onboard"), b"")
 
+    def test_permanent_image_has_usb_rescue_and_only_the_permanent_marker(self):
+        rooted = self.write("rooted.img", stock_image(mkcpio.pack([regular("sbin/adbd", b"daemon")])))
+        output = self.path / "boot.img"
+        command = ["make-ram-image.py", "--permanent", "--stock", str(self.stock),
+                   "--initramfs", str(self.initramfs), "--output", str(output),
+                   "--allow-unknown-stock", "--adbd-from", str(rooted)]
+        with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(io.StringIO()):
+            ram.main()
+        disk = ram.read_image(output)[2]
+        self.assertEqual(ram.extract(disk, "etc/permanent-boot"), b"")
+        self.assertEqual(ram.extract(disk, "sbin/adbd"), b"daemon")
+        self.assertEqual(ram.extract(disk, "dev/__properties__"), ram.PROPERTIES)
+        names = {name for name, _, _ in ram.unpack(disk, output)}
+        self.assertNotIn("etc/mount-onboard", names)
+        self.assertNotIn("lib/modules/8189fs.ko", names)
+
+    def test_permanent_checks_final_padded_size_and_leaves_ram_limit_alone(self):
+        limit = 6_258_688
+        self.assertEqual(ram.P1_LIMIT, limit)
+        options = dict(permanent=True, adbd=b"daemon")
+        size = len(self.build(self.stock, self.initramfs, **options))
+        # One more kernel byte will consume a whole extra page in the final image.
+        kernel = ram.pad(KERNEL, 2048) + bytes(limit - size)
+        exact = self.write("exact.img", stock_image(b"stock", kernel=kernel))
+        self.assertEqual(len(self.build(exact, self.initramfs, **options)), limit)
+        large = self.write("large.img", stock_image(b"stock", kernel=kernel + b"x"))
+        with self.assertRaisesRegex(SystemExit, "mmcblk0p1 holds only 6258688"):
+            self.build(large, self.initramfs, **options)
+        self.assertGreater(len(self.build(large, self.initramfs, adbd=b"daemon")), limit)
+
+    def test_permanent_requires_adbd_and_external_wifi_module(self):
+        with self.assertRaisesRegex(SystemExit, "--adbd-from"):
+            self.build(self.stock, self.initramfs, permanent=True)
+        with self.assertRaisesRegex(SystemExit, "--wifi-module"):
+            self.build(self.stock, self.initramfs, adbd=b"daemon", permanent=True, wifi_module=MODULE)
+
+    def test_permanent_marker_cannot_be_smuggled_into_a_ram_test(self):
+        for marker in ("etc/permanent-boot", "./etc//permanent-boot", "other/permanent-boot"):
+            self.assert_initramfs_refused("--permanent", self.initramfs.read_bytes() +
+                                          mkcpio.pack([regular(marker, b"")]))
+
     def test_a_broken_initramfs_is_refused(self):
         good = self.initramfs.read_bytes()
         archive = gzip.decompress(good)
@@ -234,11 +275,11 @@ class ScriptTest(unittest.TestCase):
         nodes = []
         for path in (SCRIPTS.parent / "initramfs").iterdir():
             script = path.read_text()
-            nodes += re.findall(r"mknod .* b .*", script)
+            nodes += re.findall(r"mknod .* b [^;\n]*", script)
             self.assertFalse(set(re.findall(r"mmcblk\w*", script)) - {"mmcblk0p4"}, path)
         self.assertEqual(nodes, ["mknod -m 600 /dev/mmcblk0p4 b 179 4"])
         init = (SCRIPTS.parent / "initramfs" / "init").read_text()
-        self.assertIn("storage() {\n\t[ -f /etc/mount-onboard ] && "
+        self.assertIn("storage() {\n\tif ! $permanent; then\n\t\t[ -f /etc/mount-onboard ] && "
                       "[ ! -L /etc/mount-onboard ] || return 0\n", init)
 
     def test_nothing_is_switched_off_before_the_book_partition_is_offline(self):
@@ -253,7 +294,7 @@ class ScriptTest(unittest.TestCase):
 
     def test_telnet_never_starts_in_an_image_with_wifi(self):
         rescue = (SCRIPTS.parent / "initramfs" / "init").read_text().split("\nrescue() {\n")[1]
-        guard = rescue.index("if [ -e /lib/modules/8189fs.ko ]; then")
+        guard = rescue.index("if $permanent || [ -e /lib/modules/8189fs.ko ]; then")
         self.assertLess(guard, rescue.index("telnetd -l"))
         self.assertIn("\t\treturn\n", rescue[guard:rescue.index("telnetd -l")])
 

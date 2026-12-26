@@ -42,7 +42,9 @@ jobs:
             out/make-ram-image.py
             out/mkcpio.py
             out/mxcfb_shim.so
+            out/vision5-boot-initramfs.cpio.gz
             out/vision5-ramtest-initramfs.cpio.gz
+            out/vision5-system-payload.tar.gz
             out/wpa_cli
             out/wpa_supplicant
 

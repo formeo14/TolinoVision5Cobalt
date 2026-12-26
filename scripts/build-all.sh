@@ -19,9 +19,9 @@ CC=$MUSL/bin/musl-gcc
 COBALT=$WORK/cobalt
 JOBS=$(nproc)
 
-# What the RAM image carries. The whole set is in the cobalt archive; the
-# image stays small because it lives in the reader's memory.
-read -ra image_apps <<<"${INITRAMFS_APPS:-launcher settings terminal todo tictactoe books store panels}"
+# INITRAMFS_APPS can customize a RAM test without changing the permanent system.
+system_apps=(launcher settings books panels store)
+read -ra image_apps <<<"${INITRAMFS_APPS:-${system_apps[*]}}"
 apps=(launcher audiobook terminal todo brief chat gutenbird gallery tictactoe
 	magnet hn rss settings books panels sidekick store)
 
@@ -137,7 +137,7 @@ step_busybox() {
 	# Not a pipe: `yes` always dies of SIGPIPE, and only make's status counts.
 	"${make[@]}" oldconfig < <(yes "" 2>/dev/null) >/dev/null || die "BusyBox oldconfig failed"
 	for sym in LFS STATIC FEATURE_INSTALLER FEATURE_SH_MATH FEATURE_TELNETD_STANDALONE \
-		FEATURE_MOUNT_FLAGS FEATURE_IP_ADDRESS FEATURE_IP_ROUTE FEATURE_WGET_HTTPS; do
+		FEATURE_MOUNT_FLAGS FEATURE_SEAMLESS_GZ FEATURE_IP_ADDRESS FEATURE_IP_ROUTE FEATURE_WGET_HTTPS; do
 		grep -qx "CONFIG_$sym=y" "$source/.config" || die "BusyBox CONFIG_$sym=y was not enabled"
 	done
 	"${make[@]}" -j"$JOBS" busybox
@@ -145,7 +145,7 @@ step_busybox() {
 	applets=$(qemu-arm -r 3.0.35 "$source/busybox" --list)
 	for applet in sh mount mknod mkdir dirname grep ls sed tee ifconfig udhcpd telnetd timeout \
 		sleep chmod sync reboot poweroff nohup cat uname umount killall tr insmod rmmod \
-		lsmod udhcpc ip ping wget nslookup; do
+		lsmod udhcpc ip ping wget nslookup tar ln; do
 		grep -qx "$applet" <<<"$applets" || die "BusyBox was built without $applet"
 	done
 	cp "$source/busybox" "$OUT/busybox"
@@ -246,9 +246,10 @@ step_cobalt-tests() {
 }
 
 step_initramfs() {
-	say "RAM test initramfs"
+	say "Boot and RAM test initramfs"
 	local list=$WORK/initramfs.list home=/mnt/onboard/.adds/cobalt app
 	local certificates=/etc/ssl/certs/ca-certificates.crt
+	local payload=(wpa_supplicant wpa_cli cobalt/bin/kobod)
 	[ -s "$certificates" ] || die "$certificates is missing"
 	{
 		for app in /bin /sbin /dev /proc /sys /tmp /root /etc /etc/ssl /etc/ssl/certs \
@@ -263,21 +264,32 @@ step_initramfs() {
 		echo "file /sbin/reboot 0755 $ROOT/initramfs/power"
 		echo "file /sbin/wifi-event 0755 $ROOT/initramfs/wifi-event"
 		echo "file /sbin/dhcp-event 0755 $ROOT/initramfs/dhcp-event"
-		echo "file $certificates 0644 $certificates"
 		echo "file /etc/passwd 0644 $ROOT/initramfs/passwd"
 		echo "file /bin/busybox 0755 $OUT/busybox"
+		echo "slink /bin/sh busybox"
+		echo "slink /system/bin /bin"
+	} >"$list"
+	python3 "$ROOT/scripts/mkcpio.py" "$list" "$OUT/vision5-boot-initramfs.cpio.gz"
+
+	{
+		echo "file $certificates 0644 $certificates"
 		echo "file /bin/epdc_test 0755 $OUT/epdc_test"
 		echo "file /bin/wpa_supplicant 0755 $OUT/wpa_supplicant"
 		echo "file /bin/wpa_cli 0755 $OUT/wpa_cli"
-		echo "slink /bin/sh busybox"
-		echo "slink /system/bin /bin"
 		for app in kobod "${image_apps[@]/#/kobo-}"; do
 			echo "file $home/bin/$app 0755 $OUT/cobalt/bin/$app"
 		done
-	} >"$list"
+	} >>"$list"
 	python3 "$ROOT/scripts/mkcpio.py" "$list" "$OUT/vision5-ramtest-initramfs.cpio.gz"
+	# List files explicitly so a previous build cannot leave extra applications.
+	for app in "${system_apps[@]}"; do payload+=("cobalt/bin/kobo-$app"); done
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
+		--transform='s|^wpa_|bin/wpa_|' -cf - -C "$OUT" "${payload[@]}" -C / "${certificates#/}" |
+		gzip -9n >"$OUT/vision5-system-payload.tar.gz"
+	# Check the actual target tar applet and its gzip support before publishing.
+	qemu-arm -r 3.0.35 "$OUT/busybox" tar -tzf "$OUT/vision5-system-payload.tar.gz"
 	cp "$ROOT/scripts/make-ram-image.py" "$ROOT/scripts/mkcpio.py" "$OUT/"
-	ls -l "$OUT/vision5-ramtest-initramfs.cpio.gz"
+	ls -l "$OUT"/vision5-{boot-initramfs.cpio.gz,ramtest-initramfs.cpio.gz,system-payload.tar.gz}
 }
 
 step_sums() {
@@ -285,7 +297,8 @@ step_sums() {
 	(
 		cd "$OUT"
 		sha256sum epdc_test mxcfb_shim.so busybox wpa_supplicant wpa_cli cobalt-vision5-armv7.tar.gz \
-			vision5-ramtest-initramfs.cpio.gz make-ram-image.py mkcpio.py | tee SHA256SUMS
+			vision5-boot-initramfs.cpio.gz vision5-ramtest-initramfs.cpio.gz \
+			vision5-system-payload.tar.gz make-ram-image.py mkcpio.py | tee SHA256SUMS
 	)
 }
 

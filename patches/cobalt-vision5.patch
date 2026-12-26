@@ -1470,7 +1470,7 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..08c32d9 100644
+index 41744b0..f1e7e61 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
 @@ -36,6 +36,7 @@
@@ -1948,7 +1948,7 @@ index 41744b0..08c32d9 100644
      let covered = status.switcher.take().is_some_and(|open| open.drawn());
      if let Some(previous) = index_of(apps, front) {
          if !covered {
-@@ -10204,6 +10395,18 @@ fn start_application(
+@@ -10204,6 +10395,22 @@ fn start_application(
          identity_slot,
      } = launch;
      let mut command = application_command(&program, &child_socket, reader_offset_minutes());
@@ -1956,6 +1956,10 @@ index 41744b0..08c32d9 100644
 +    // needs to know there is no stock reader or audio hardware.
 +    if kobo_hal::standalone() && (expected_name == "launcher" || expected_name == "settings") {
 +        command.env("COBALT_STANDALONE", "1");
++    }
++    // The sandboxed launcher cannot check for its optional Terminal tile.
++    if expected_name == "launcher" && Path::new(COBALT_ROOT).join("bin/kobo-terminal").is_file() {
++        command.env("COBALT_HAS_TERMINAL", "1");
 +    }
 +    // Books cannot inspect its sibling applications from inside the sandbox.
 +    if expected_name == "books"
@@ -1967,7 +1971,7 @@ index 41744b0..08c32d9 100644
      // Settings shows the reader's Wi-Fi address, which an owner needs for
      // `--device` and for their router's client list. Applications cannot open
      // sockets, so the runtime looks it up for Settings and for nothing else:
-@@ -11749,6 +11952,10 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
+@@ -11749,6 +11956,10 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
  /// important the caller believes the frame to be.
  struct Painter {
      frames: FramePlanner,
@@ -1978,7 +1982,7 @@ index 41744b0..08c32d9 100644
      /// Whether the next paint cleans what it repaints. See
      /// [`FramePlanner::plan_clean`].
      clean_next: bool,
-@@ -11759,6 +11966,8 @@ impl Painter {
+@@ -11759,6 +11970,8 @@ impl Painter {
          Self {
              frames: FramePlanner::new(width, height),
              clean_next: false,
@@ -1987,7 +1991,7 @@ index 41744b0..08c32d9 100644
          }
      }
 
-@@ -11769,6 +11978,7 @@ impl Painter {
+@@ -11769,6 +11982,7 @@ impl Painter {
      /// longer there, the next paint would only redraw what changed and leave
      /// the rest of the picture showing through.
      fn forget(&mut self) {
@@ -1995,7 +1999,7 @@ index 41744b0..08c32d9 100644
          self.frames.invalidate();
      }
 
-@@ -11788,6 +11998,13 @@ impl Painter {
+@@ -11788,6 +12002,13 @@ impl Painter {
          whole_screen: Rect,
          surface: &Surface,
      ) -> Result<(), String> {
@@ -2009,7 +2013,7 @@ index 41744b0..08c32d9 100644
          let planned = if std::mem::take(&mut self.clean_next) {
              self.frames.plan_clean(surface)
          } else {
-@@ -11808,6 +12025,12 @@ impl Painter {
+@@ -11808,6 +12029,12 @@ impl Painter {
          surface: &Surface,
          damage: kobo_ui::Rect,
      ) -> Result<(), String> {
@@ -2022,7 +2026,7 @@ index 41744b0..08c32d9 100644
          let Some(transition) = self.frames.plan_damage(surface, damage, PanelWaveform::Du) else {
              return Ok(());
          };
-@@ -11878,13 +12101,28 @@ impl Painter {
+@@ -11878,13 +12105,28 @@ impl Painter {
              let y = usize::try_from(update.region.y).map_err(|_| out_of_surface())?;
              let width = usize::try_from(update.region.width).map_err(|_| out_of_surface())?;
              let height = usize::try_from(update.region.height).map_err(|_| out_of_surface())?;
@@ -3142,7 +3146,7 @@ index 454eee5..7e2244f 100644
          }
          let base = screen.nav_bar_marked(0, places);
 diff --git a/examples/launcher/src/main.rs b/examples/launcher/src/main.rs
-index 89ed257..aa11e4d 100644
+index 89ed257..33994c5 100644
 --- a/examples/launcher/src/main.rs
 +++ b/examples/launcher/src/main.rs
 @@ -7,7 +7,7 @@
@@ -3154,15 +3158,26 @@ index 89ed257..aa11e4d 100644
  //! rather than something hidden in a menu. The reader is not an application and
  //! cannot be one: it owns the framebuffer, input, power and Wi-Fi while it
  //! runs, and its lifecycle belongs to vendor init. Showing it again means
-@@ -147,6 +147,7 @@ struct Startup {
+@@ -147,6 +147,8 @@ struct Startup {
 
  #[derive(Default)]
  struct Launcher {
 +    standalone: bool,
++    has_terminal: bool,
      startup: Option<Startup>,
      view: View,
      /// Which page of entries is showing.
-@@ -310,9 +311,11 @@ impl Launcher {
+@@ -270,7 +272,8 @@ impl Launcher {
+     /// tile coming forward moves nothing else on the screen.
+     fn tiles(&self, context: &Context) -> Vec<usize> {
+         let tab = self.browser_tab(context);
+-        let mut tiles: Vec<usize> = (0..self.entry_count())
++        let mut tiles: Vec<usize> = self
++            .entry_indices()
+             .filter(|&index| ENTRIES.get(index).is_none_or(|entry| !entry.on_tab_bar))
+             .filter(|&index| Some(index) != tab)
+             .collect();
+@@ -310,9 +313,11 @@ impl Launcher {
 
      fn browser_tab(&self, context: &Context) -> Option<usize> {
          let position = self.installed.iter().position(|app| app.id == "browser")?;
@@ -3175,7 +3190,7 @@ index 89ed257..aa11e4d 100644
              .then_some(ENTRIES.len() + position)
      }
 
-@@ -383,8 +386,10 @@ impl Launcher {
+@@ -383,8 +388,10 @@ impl Launcher {
              ("home", "Apps", Glyph::App),
              ("books", "Books", Glyph::Book),
              ("settings", "Settings", Glyph::Settings),
@@ -3187,15 +3202,29 @@ index 89ed257..aa11e4d 100644
          if self.browser_tab(context).is_some() {
              tabs.insert(2, ("open-browser", "Browse", Glyph::Globe));
          }
-@@ -509,6 +514,7 @@ impl KoboApp for Launcher {
+@@ -442,8 +449,10 @@ impl Launcher {
+             .build()
+     }
+
+-    fn entry_count(&self) -> usize {
+-        ENTRIES.len() + self.installed.len()
++    fn entry_indices(&self) -> impl Iterator<Item = usize> + '_ {
++        (0..ENTRIES.len() + self.installed.len()).filter(|&index| {
++            !self.standalone || self.has_terminal || self.entry_name(index) != "terminal"
++        })
+     }
+
+     fn entry(&self, index: usize) -> DisplayEntry {
+@@ -509,6 +518,8 @@ impl KoboApp for Launcher {
      }
 
      fn on_start(&mut self, context: &mut Context) {
 +        self.standalone = std::env::var_os("COBALT_STANDALONE").is_some_and(|v| v == "1");
++        self.has_terminal = std::env::var_os("COBALT_HAS_TERMINAL").is_some();
          context.applications().installed();
          context.device().read_identity();
          // Asked only when there are notes for this version to show. Every
-@@ -663,7 +669,7 @@ impl KoboApp for Launcher {
+@@ -663,7 +674,7 @@ impl KoboApp for Launcher {
              self.show(context);
              return;
          }
@@ -3204,7 +3233,21 @@ index 89ed257..aa11e4d 100644
              self.view = View::Leaving;
              // The screen is painted before leaving so the panel explains the
              // wait. E Ink holds the last image at zero power, so this costs one
-@@ -725,6 +731,9 @@ impl KoboApp for Launcher {
+@@ -677,9 +688,10 @@ impl KoboApp for Launcher {
+             self.show(context);
+             return;
+         }
+-        if let Some(index) = (0..self.entry_count())
+-            .position(|index| action == action_id(&opening(&self.entry(index).name)))
+-        {
++        let selected = self
++            .entry_indices()
++            .find(|&index| action == action_id(&opening(self.entry_name(index))));
++        if let Some(index) = selected {
+             // Paint first, then ask. The runtime stops this application to
+             // start the other one, so this is the last chance to leave
+             // something on the panel explaining the wait.
+@@ -725,6 +737,9 @@ impl KoboApp for Launcher {
          }
          match (request, result) {
              (DeviceRequest::ListInstalledApps, DeviceResult::Apps { mut entries }) => {
@@ -3214,12 +3257,12 @@ index 89ed257..aa11e4d 100644
                  entries.sort_by(|left, right| {
                      left.title
                          .to_ascii_lowercase()
-@@ -1662,6 +1671,28 @@ mod tests {
+@@ -1662,6 +1677,33 @@ mod tests {
          }
      }
 
 +    #[test]
-+    fn vision5_has_neither_a_reader_exit_nor_an_audio_tile() {
++    fn vision5_hides_reader_audio_and_missing_terminal() {
 +        use kobo_sdk::KoboApp;
 +        let mut launcher = Launcher {
 +            standalone: true,
@@ -3236,8 +3279,13 @@ index 89ed257..aa11e4d 100644
 +        let layout = launcher.home(&context).layout_with(&CLARA_BW_METRICS, &Chrome::with_back(false));
 +        assert!(layout.rect_of_action(action_id("reader")).is_none());
 +        assert!(layout.rect_of_action(action_id("books")).is_some());
++        assert!(layout.rect_of_action(action_id("open-terminal")).is_none());
++        assert!(layout.rect_of_action(action_id("open-panels")).is_some());
 +        launcher.on_action(&mut context, action_id("reader"));
-+        assert!(!matches!(launcher.view, View::Leaving));
++        launcher.on_action(&mut context, action_id("open-terminal"));
++        assert!(matches!(launcher.view, View::Home));
++        launcher.has_terminal = true;
++        assert!(launcher.tiles(&context).iter().any(|&i| launcher.entry_name(i) == "terminal"));
 +    }
 +
      #[test]

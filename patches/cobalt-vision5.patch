@@ -1966,18 +1966,17 @@ index f29b4bc..4af865f 100644
      // black rectangle. Luminance uses perceptual channel weights rather than
 diff --git a/crates/kobod/src/device/quick_light.rs b/crates/kobod/src/device/quick_light.rs
 new file mode 100644
-index 0000000..fcb6df0
+index 0000000..3b6b01b
 --- /dev/null
 +++ b/crates/kobod/src/device/quick_light.rs
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,337 @@
 +//! The standalone reader's top-right shortcut, also on full-screen pages.
 +use super::{metrics_for, physical_feedback_rect, put_back, scheme_now, trace, Hosted};
 +use kobo_hal::frontlight::Frontlight;
 +use kobo_hal::touch::TouchEvent;
 +use kobo_policy::DeviceServices;
 +use kobo_ui::{
-+    ActionId, BandAlign, BandSlot, Chrome, ControlState, Emphasis, Layout, Node, NodeId, Rect,
-+    Screen, SlotWidth, Surface,
++    ActionId, BandAlign, BandSlot, Cell, Chrome, Layout, Node, NodeId, Rect, Screen, Surface,
 +};
 +
 +const CLOSE: ActionId = ActionId(9200);
@@ -2081,24 +2080,30 @@ index 0000000..fcb6df0
 +            id += 1;
 +            NodeId(id)
 +        };
-+        let mut row = |label: String, buttons: &[(ActionId, &str)]| {
-+            let mut slots = vec![BandSlot::new(
-+                SlotWidth::Fill,
-+                vec![Node::Text { id: next(), text: label, links: Vec::new() }],
-+            )];
-+            for &(action, label) in buttons {
-+                slots.push(BandSlot::new(
-+                    SlotWidth::Fixed(if action == CLOSE { 190 } else { 132 }),
-+                    vec![Node::Button {
++        // A band keeps at most three slots. Use one for the label and
++        // one for a row of keys so the presets survive on narrow panels.
++        let mut row = |label: String, buttons: &[(ActionId, &str)]| Node::Band {
++            id: next(),
++            align: BandAlign::Middle,
++            slots: vec![
++                BandSlot::fill(vec![Node::Text {
++                    id: next(),
++                    text: label,
++                    links: Vec::new(),
++                }]),
++                BandSlot::fixed(
++                    if buttons.len() == 1 { 190 } else { 520 },
++                    vec![Node::Grid {
 +                        id: next(),
-+                        action,
-+                        label: label.to_owned(),
-+                        state: ControlState::Enabled,
-+                        emphasis: Emphasis::Normal,
++                        columns: u8::try_from(buttons.len()).unwrap_or(1),
++                        square: false,
++                        cells: buttons
++                            .iter()
++                            .map(|&(action, label)| Cell::new(action, label))
++                            .collect(),
 +                    }],
-+                ));
-+            }
-+            Node::Band { id: next(), align: BandAlign::Middle, slots }
++                ),
++            ],
 +        };
 +        let mut nodes = vec![
 +            row("Quick light".into(), &[(CLOSE, "Close")]),
@@ -2144,8 +2149,13 @@ index 0000000..fcb6df0
 +        let logical = physical.oriented(orientation);
 +        let chrome = Chrome::with_back(false).with_appearance(appearance).with_scheme(scheme_now());
 +        let layout = screen.layout_with(&logical, &chrome);
-+        let last = layout.rect_of_action(if levels.warmth.is_some() { WARM } else { HALF })?;
-+        let bottom = (last.y + last.height + 16).min(logical.height);
++        // A wrapped label can end below the keys it sits beside.
++        let bottom = layout
++            .content
++            .y
++            .saturating_add(layout.flow_height)
++            .saturating_add(16)
++            .min(logical.height);
 +        let rect = Rect { x: 0, y: 0, width: logical.width, height: bottom };
 +        let region = physical_feedback_rect(rect, orientation, turn, &physical);
 +        let mut frame = Surface::new(
@@ -2250,6 +2260,35 @@ index 0000000..fcb6df0
 +            let composed = bar.over(&page);
 +            assert_ne!(composed.pixels, page.pixels);
 +            assert!(page.pixels.iter().all(|&v| v == 127));
++        }
++    }
++
++    #[test]
++    fn vision5_rows_keep_every_key_at_all_text_sizes() {
++        use kobo_ui::{DisplayMetrics, Orientation, TextScale};
++        for text_scale in TextScale::STEPS {
++            let panel = DisplayMetrics::for_panel(1264, 1680, 300, text_scale);
++            for orientation in [Orientation::Portrait, Orientation::Landscape] {
++                let metrics = panel.oriented(orientation);
++                for warmth in [None, Some(100)] {
++                    let screen = Levels { brightness: 100, warmth }.screen();
++                    let layout = screen.layout_with(&metrics, &Chrome::with_back(false));
++                    let bottom = layout.content.y + layout.flow_height;
++                    assert!(bottom + 16 < metrics.height);
++                    let mut actions = vec![CLOSE, DIM, BRIGHT, OFF, HALF];
++                    if warmth.is_some() {
++                        actions.extend([COOLER, WARMER, COOL, WARM]);
++                    }
++                    for action in actions {
++                        let r = layout.rect_of_action(action).expect("missing light control");
++                        assert!(r.x >= 0 && r.x + r.width <= metrics.width);
++                        assert!(r.y >= 0 && r.y + r.height <= bottom);
++                        assert!(r.width >= metrics.touch_target_minimum());
++                        assert!(r.height >= metrics.touch_target_minimum());
++                        assert_eq!(layout.hit_test(r.x + r.width / 2, r.y + r.height / 2), Some(action));
++                    }
++                }
++            }
 +        }
 +    }
 +

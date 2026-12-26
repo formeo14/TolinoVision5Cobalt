@@ -21,9 +21,9 @@ JOBS=$(nproc)
 
 # What the RAM image carries. The whole set is in the cobalt archive; the
 # image stays small because it lives in the reader's memory.
-read -ra image_apps <<<"${INITRAMFS_APPS:-launcher settings terminal todo tictactoe books store}"
+read -ra image_apps <<<"${INITRAMFS_APPS:-launcher settings terminal todo tictactoe books store panels}"
 apps=(launcher audiobook terminal todo brief chat gutenbird gallery tictactoe
-	magnet hn rss settings books sidekick store)
+	magnet hn rss settings books panels sidekick store)
 
 say() { printf '\n== %s\n' "$*"; }
 die() {
@@ -215,6 +215,7 @@ step_cobalt() {
 	for app in "${apps[@]}"; do packages+=(--package "kobo-$app"); done
 	(
 		cd "$COBALT"
+		export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=+vfp3,+d32,+neon"
 		cargo build --release --locked --target "$RUST_TARGET" --package kobod --features device-write
 		cargo build --release --locked --target "$RUST_TARGET" "${packages[@]}"
 	)
@@ -224,7 +225,7 @@ step_cobalt() {
 		install -m 0755 "$binaries/$app" "$OUT/cobalt/bin/$app"
 	done
 	# A usage error is a pass, only a binary that cannot run at all is not.
-	qemu-arm -r 3.0.35 "$OUT/cobalt/bin/kobod" --help >/dev/null 2>&1 || status=$?
+	qemu-arm -cpu cortex-a9 -r 3.0.35 "$OUT/cobalt/bin/kobod" --help >/dev/null 2>&1 || status=$?
 	[ "$status" -lt 126 ] || die "kobod does not run under qemu-arm (exit $status)"
 	cp "$COBALT/LICENSE" "$COBALT/THIRD-PARTY.md" "$OUT/cobalt/"
 	tar -C "$OUT" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - cobalt |

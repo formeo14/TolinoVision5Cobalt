@@ -10,6 +10,7 @@
 static unsigned long seen_request;
 static unsigned char seen[72];
 static size_t seen_size;
+static void *seen_argument;
 static long answer;
 static int error_number;
 static int failures;
@@ -23,6 +24,7 @@ long kernel_ioctl(int fd, unsigned long request, void *argument)
 {
 	(void)fd;
 	seen_request = request;
+	seen_argument = argument;
 	memset(seen, 0, sizeof(seen));
 	if (argument && seen_size)
 		memcpy(seen, argument, seen_size);
@@ -59,10 +61,26 @@ int main(void)
 		moved &= word(index) == 100 + (uint32_t)index;
 	check(moved, "region to flags keep their place");
 	for (index = 9, moved = 1; index < 16; index++)
+		moved &= word(index) == 0;
+	check(moved, "an unused alt buffer is zeroed");
+	check(nickel[4] == 9, "chosen waveform is handed back");
+	for (index = 0, moved = 1; index < 17; index++)
+		moved &= index == 4 || nickel[index] == 100 + (uint32_t)index;
+	check(moved, "nothing else of the caller's update changes");
+
+	nickel[4] = 104;
+	nickel[8] = 0x100;
+	check(shim_ioctl(3, 0x4044462EUL, nickel) == 0, "alt buffer update returns 0");
+	for (index = 9, moved = 1; index < 16; index++)
 		moved &= word(index) == 101 + (uint32_t)index;
 	check(moved, "alt buffer loses only its virtual address");
-	check(nickel[4] == 9, "chosen waveform is handed back");
 	check(nickel[9] == 109 && nickel[16] == 116, "caller's alt buffer is untouched");
+
+	nickel[4] = 104;
+	answer = -22;
+	check(shim_ioctl(3, 0x4044462EUL, nickel) == -1, "a refused update is -1");
+	check(nickel[4] == 104, "a refused update leaves the waveform alone");
+	answer = 0;
 
 	seen_size = 8;
 	answer = 12;
@@ -75,5 +93,14 @@ int main(void)
 	check(shim_ioctl(3, 0x1234, &other) == -1, "a kernel error is -1");
 	check(error_number == 25, "errno is set");
 	check(seen_request == 0x1234 && word(0) == 5, "other requests pass through");
+
+	answer = 0;
+	check(shim_ioctl(3, 0x5451) == 0 && seen_request == 0x5451 && !seen_argument,
+	      "a request without argument sends none");
+	check(shim_ioctl(3, 0x7001) == 0 && seen_request == 0x7001 && !seen_argument,
+	      "RTC_AIE_ON without argument sends none");
+	seen_size = 0;
+	check(shim_ioctl(3, 0x4600, &other) == 0 && seen_argument == &other,
+	      "an old style request keeps its argument");
 	return failures != 0;
 }

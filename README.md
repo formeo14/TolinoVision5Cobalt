@@ -35,13 +35,20 @@ fastboot boot vision5-ramtest.img
 ```
 
 - Use `fastboot boot` only, never `fastboot flash`. If the bootloader rejects
-  the image, stop there. Whether it accepts one, and up to what size, is unknown.
+  the image, stop there.
+- `make-ram-image.py` refuses any stock image but the known 16.2.0 one unless
+  you pass `--allow-unknown-stock`. It also refuses a damaged initramfs, one
+  with a block device in it and images over 128 MiB.
 - `--adbd-from` takes a boot image whose `adbd` keeps root. Without it the
   reader appears as a USB network adapter and offers `telnet 192.168.7.2`.
   That shell has no password, but it only listens on the USB cable.
-- The image creates no device node for the internal storage and mounts none of it.
+  With `adbd`, Windows may ask for the ADB driver again, because the empty
+  storage drive of the stock system is gone.
+- The image creates no device node for the internal storage or raw memory and
+  mounts no storage. The rescue shell is root, so it could still do both.
 - It restarts into the stock system after 60 minutes. `touch /tmp/stay` in the
-  shell cancels that. Holding the power button ends it at any time.
+  shell cancels that. A frozen kernel cannot restart itself, and whether
+  holding the power button then helps is **not measured**.
 
 It first runs `epdc_test --display`: a black frame, a large square top left, a
 small one top right, a bar at the bottom and 16 greys. If that works, Cobalt

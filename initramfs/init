@@ -1,12 +1,13 @@
 #!/bin/busybox sh
 # PID 1 of the Vision 5 RAM test. It mounts virtual filesystems only, makes
-# nodes for character devices only and never opens /dev/watchdog, whose timer
-# cannot be stopped again. The eMMC has no device node here at all.
+# nodes for the few character devices listed in make_nodes and never opens
+# /dev/watchdog, whose timer cannot be stopped again. Neither the eMMC nor the
+# raw memory has a device node here at all.
 
 # proc first: the installer finds its own path through /proc/self/exe.
 /bin/busybox mount -t proc proc /proc
 /bin/busybox --install -s /bin 2>/dev/null
-export PATH=/bin:/sbin HOME=/root TERM=vt100
+export PATH=/sbin:/bin HOME=/root TERM=vt100
 
 LOG=/tmp/ramtest.log
 COBALT=/mnt/onboard/.adds/cobalt/bin
@@ -17,12 +18,28 @@ log() {
 	echo "ramtest: $*" | tee -a "$LOG" >/dev/console
 }
 
+# Back to the stock system on its own, even when the setup below hangs. It
+# starts first and needs nothing but BusyBox itself.
+(
+	/bin/busybox sleep $((MINUTES * 60))
+	[ -e /tmp/stay ] && exit
+	log "$MINUTES minutes are up, restarting"
+	/bin/busybox reboot -f &
+	# Still here: a driver is stuck, so restart without asking the drivers.
+	/bin/busybox sleep 20
+	echo b >/proc/sysrq-trigger
+) &
+
 make_nodes() {
 	for entry in /sys/dev/char/*; do
 		number=${entry##*/}
 		name=$(sed -n 's/^DEVNAME=//p' "$entry/uevent")
 		case $name in
-		'' | watchdog*) continue ;;
+		null | zero | random | urandom | tty | console | ptmx) ;;
+		fb0 | input/event[0-9]* | watchdog) ;;
+		# The kernel's end of adb. adbd is no use without it.
+		android_adb) [ -x /sbin/adbd ] || continue ;;
+		*) continue ;;
 		esac
 		[ -e "/dev/$name" ] && continue
 		mkdir -p "$(dirname "/dev/$name")"
@@ -44,9 +61,9 @@ usb() {
 
 rescue() {
 	if [ -x /sbin/adbd ]; then
-		# The stock IDs, so the installed driver matches. The storage half
-		# has no file behind it and shows the computer an empty drive.
-		usb 6052 mass_storage,adb 0
+		# The stock IDs without the stock storage half. Windows sees a new
+		# device in that and may ask for the driver again.
+		usb 6052 adb 0
 		/sbin/adbd >>/tmp/adbd.log 2>&1 &
 		log "rescue shell: adb"
 		return
@@ -82,17 +99,8 @@ echo on >/sys/power/state
 echo ramtest >/sys/power/wake_lock
 
 log "kernel $(uname -r)"
-rescue
-
-# Back to the stock system on its own, even with no way in and no picture.
-(
-	sleep $((MINUTES * 60))
-	[ -e /tmp/stay ] && exit
-	log "$MINUTES minutes are up, restarting"
-	sync
-	reboot -f
-) &
 log "restarting in $MINUTES minutes unless /tmp/stay exists"
+rescue
 
 epdc_test --info >/tmp/info.txt 2>&1
 log "epdc_test --info: exit $?, see /tmp/info.txt"

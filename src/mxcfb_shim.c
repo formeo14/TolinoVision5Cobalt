@@ -15,6 +15,7 @@
 #define SEND_UPDATE_V1 0x4040462EUL
 #define WAIT_MARKER_U32 0x4004462FUL
 #define WAIT_MARKER_DATA 0xC008462FUL
+#define USE_ALT_BUFFER 0x100U
 
 struct rect {
 	uint32_t top, left, width, height;
@@ -79,14 +80,15 @@ static long kernel_ioctl(int fd, unsigned long request, void *argument)
 
 static long send_ntx_update(int fd, struct update_ntx *update)
 {
-	struct update_v1 v1;
+	struct update_v1 v1 = {.head = update->head};
 	long result;
 
-	v1.head = update->head;
-	v1.alt = update->alt;
+	if (update->head.flags & USE_ALT_BUFFER)
+		v1.alt = update->alt;
 	result = kernel_ioctl(fd, SEND_UPDATE_V1, &v1);
 	/* The driver writes the waveform it chose back. */
-	update->head = v1.head;
+	if (result == 0)
+		update->head.waveform_mode = v1.head.waveform_mode;
 	return result;
 }
 
@@ -99,15 +101,9 @@ static long wait_u32_marker(int fd, const uint32_t *marker)
 	return kernel_ioctl(fd, WAIT_MARKER_DATA, &data);
 }
 
-EXPORT int ioctl(int fd, unsigned long request, ...)
+static int dispatch_ioctl(int fd, unsigned long request, void *argument)
 {
-	va_list arguments;
-	void *argument;
 	long result;
-
-	va_start(arguments, request);
-	argument = va_arg(arguments, void *);
-	va_end(arguments);
 
 	if (request == SEND_UPDATE_NTX && argument)
 		result = send_ntx_update(fd, argument);
@@ -122,3 +118,42 @@ EXPORT int ioctl(int fd, unsigned long request, ...)
 	}
 	return (int)result;
 }
+
+#ifdef SHIM_TEST
+/*
+ * Host test entry point: only known argument-bearing requests pull va_arg,
+ * so argumentless ioctls such as FIOCLEX or RTC_AIE_ON never read missing args.
+ */
+static int takes_argument(unsigned long request)
+{
+	switch (request) {
+	case SEND_UPDATE_NTX:
+	case WAIT_MARKER_U32:
+	case 0x1234:
+		return 1;
+	}
+	return ((request >> 30) & 3UL) != 0 || ((request >> 16) & 0x3FFFUL) != 0;
+}
+
+EXPORT int ioctl(int fd, unsigned long request, ...)
+{
+	va_list arguments;
+	void *argument = 0;
+
+	if (takes_argument(request)) {
+		va_start(arguments, request);
+		argument = va_arg(arguments, void *);
+		va_end(arguments);
+	}
+	return dispatch_ioctl(fd, request, argument);
+}
+#else
+/*
+ * On ARM EABI, r0/r1/r2 carry (fd, request, optional arg) identically for
+ * variadic and fixed-arg callers, avoiding va_arg UB on argumentless ioctls.
+ */
+EXPORT int ioctl(int fd, unsigned long request, void *argument)
+{
+	return dispatch_ioctl(fd, request, argument);
+}
+#endif

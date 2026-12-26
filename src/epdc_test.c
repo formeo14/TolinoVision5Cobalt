@@ -1,7 +1,7 @@
 /*
  * Display, touch and key test for the Tolino Vision 5 stock kernel (3.0.35).
  *
- * --selftest   check structure sizes and request numbers, opens no device
+ * --selftest   check structures, request numbers and format check, opens no device
  * --info       read-only: framebuffer, input and light facts
  * --display    draw an orientation pattern through both update modes
  * --events N   print touch and key events for N seconds
@@ -80,6 +80,43 @@ static double now(void)
 	return (double)time.tv_sec + (double)time.tv_nsec / 1e9;
 }
 
+static int is_field(const struct fb_bitfield *field, uint32_t offset, uint32_t length)
+{
+	return field->offset == offset && field->length == length;
+}
+
+/* The caller has checked the geometry, so the size cannot overflow. */
+static int is_rgb565(const struct fb_var_screeninfo *var, const struct fb_fix_screeninfo *fix)
+{
+	return var->bits_per_pixel == 16 && is_field(&var->red, 11, 5) &&
+	       is_field(&var->green, 5, 6) && is_field(&var->blue, 0, 5) &&
+	       fix->smem_len >= (size_t)fix->line_length * var->yres;
+}
+
+static int format_test(void)
+{
+	const struct fb_var_screeninfo good = {
+		.yres = HEIGHT, .bits_per_pixel = 16, .red = {.offset = 11, .length = 5},
+		.green = {.offset = 5, .length = 6}, .blue = {.offset = 0, .length = 5},
+	};
+	const struct fb_fix_screeninfo memory = {.line_length = STRIDE,
+						 .smem_len = STRIDE * HEIGHT};
+	struct fb_var_screeninfo depth = good, swapped = good, narrow = good;
+	struct fb_fix_screeninfo small = memory;
+	int bad;
+
+	depth.bits_per_pixel = 32;
+	swapped.red = good.blue;
+	swapped.blue = good.red;
+	narrow.green.length = 5;
+	small.smem_len--;
+	bad = !is_rgb565(&good, &memory) || is_rgb565(&depth, &memory) ||
+	      is_rgb565(&swapped, &memory) || is_rgb565(&narrow, &memory) ||
+	      is_rgb565(&good, &small);
+	printf("framebuffer format check: %s\n", bad ? "FAILED" : "ok");
+	return bad;
+}
+
 static int selftest(void)
 {
 	int bad = sizeof(struct update) != 64 || sizeof(struct marker) != 8 ||
@@ -90,7 +127,7 @@ static int selftest(void)
 	printf("update %zu bytes, request 0x%08x, wait 0x%08x: %s\n",
 	       sizeof(struct update), (uint32_t)SEND_UPDATE,
 	       (uint32_t)WAIT_COMPLETE, bad ? "FAILED" : "ok");
-	return bad;
+	return format_test() || bad;
 }
 
 static int open_screen(int flags, struct fb_var_screeninfo *var,
@@ -263,9 +300,14 @@ static int display(void)
 	if (fd < 0)
 		return fail("open /dev/fb0");
 	if (strncmp(fix.id, "mxc_epdc_fb", sizeof(fix.id)) || var.xres != WIDTH ||
-	    var.yres != HEIGHT || var.bits_per_pixel != 16 || fix.line_length != STRIDE ||
+	    var.yres != HEIGHT || fix.line_length != STRIDE ||
 	    var.xoffset || var.yoffset) {
 		fprintf(stderr, "FAILED: this is not the Vision 5 framebuffer, nothing drawn\n");
+		close(fd);
+		return 1;
+	}
+	if (!is_rgb565(&var, &fix)) {
+		fprintf(stderr, "FAILED: not RGB565 or too little memory, see --info, nothing drawn\n");
 		close(fd);
 		return 1;
 	}

@@ -20,7 +20,7 @@ COBALT=$WORK/cobalt
 JOBS=$(nproc)
 
 # What the RAM image carries. The whole set is in the cobalt archive; the
-# image stays small because the bootloader's download limit is not known.
+# image stays small because it lives in the reader's memory.
 read -ra image_apps <<<"${INITRAMFS_APPS:-launcher settings terminal todo tictactoe}"
 apps=(launcher audiobook terminal todo brief chat gutenbird gallery tictactoe
 	magnet hn rss settings books sidekick store)
@@ -113,13 +113,13 @@ step_shim() {
 		die "the shim depends on a library"
 	fi
 	undefined=$("${CROSS}nm" --dynamic --undefined-only "$shim" | awk '{print $NF}')
-	[ -z "$(grep -Evx '__errno_location|memcpy' <<<"$undefined")" ] ||
+	[ -z "$(grep -Evx '__errno_location|memcpy|memset' <<<"$undefined")" ] ||
 		die "the shim needs unexpected symbols: $undefined"
 }
 
 step_busybox() {
 	say "BusyBox $BUSYBOX_VERSION"
-	local source=$WORK/busybox-$BUSYBOX_VERSION applets applet
+	local source=$WORK/busybox-$BUSYBOX_VERSION applets applet line sym
 	local make=(make -C "$source" ARCH=arm CROSS_COMPILE="$CROSS" CC="$CC")
 	download "$source.tar.bz2" "$BUSYBOX_SHA256" "${BUSYBOX_URLS[@]}"
 	rm -rf "$source"
@@ -134,9 +134,11 @@ step_busybox() {
 			;;
 		esac
 	done <"$ROOT/initramfs/busybox.config"
-	yes "" | "${make[@]}" oldconfig >/dev/null || true
-	grep -qx 'CONFIG_LFS=y' "$source/.config" || die "BusyBox CONFIG_LFS=y was not enabled"
-	grep -qx 'CONFIG_STATIC=y' "$source/.config" || die "BusyBox CONFIG_STATIC=y was not enabled"
+	# Not a pipe: `yes` always dies of SIGPIPE, and only make's status counts.
+	"${make[@]}" oldconfig < <(yes "" 2>/dev/null) >/dev/null || die "BusyBox oldconfig failed"
+	for sym in LFS STATIC FEATURE_INSTALLER FEATURE_SH_MATH FEATURE_TELNETD_STANDALONE; do
+		grep -qx "CONFIG_$sym=y" "$source/.config" || die "BusyBox CONFIG_$sym=y was not enabled"
+	done
 	"${make[@]}" -j"$JOBS" busybox
 	require_static "$source/busybox"
 	applets=$(qemu-arm -r 3.0.35 "$source/busybox" --list)
@@ -240,7 +242,7 @@ step_sums() {
 	(
 		cd "$OUT"
 		sha256sum epdc_test mxcfb_shim.so busybox cobalt-vision5-armv7.tar.gz \
-			vision5-ramtest-initramfs.cpio.gz | tee SHA256SUMS
+			vision5-ramtest-initramfs.cpio.gz make-ram-image.py mkcpio.py | tee SHA256SUMS
 	)
 }
 

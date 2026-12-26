@@ -25,8 +25,9 @@ jobs:
             build/musl
             build/cobalt/target
             ~/.cargo/registry
-          key: build-${{ runner.os }}-${{ hashFiles('versions.env', 'patches/*', 'scripts/build-all.sh') }}
-          restore-keys: build-${{ runner.os }}-
+          # Never falls back past versions.env: build/musl is not rebuilt.
+          key: build-${{ runner.os }}-${{ hashFiles('versions.env') }}-${{ hashFiles('patches/*', 'scripts/build-all.sh') }}
+          restore-keys: build-${{ runner.os }}-${{ hashFiles('versions.env') }}-
       - name: Build everything
         run: bash scripts/build-all.sh --install-deps
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

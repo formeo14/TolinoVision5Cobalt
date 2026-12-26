@@ -1,0 +1,1243 @@
+diff --git a/crates/kobo-abi/src/lib.rs b/crates/kobo-abi/src/lib.rs
+index ee53402..e044caa 100644
+--- a/crates/kobo-abi/src/lib.rs
++++ b/crates/kobo-abi/src/lib.rs
+@@ -894,6 +894,10 @@ pub mod input {
+     /// assigned where the pose is known. Captured on a Libra 2 on 2026-08-23.
+     pub const KEY_PAGE_193: u16 = 193;
+     pub const KEY_PAGE_194: u16 = 194;
++    /// The same two buttons on the Tolino Vision 5, whose stock kernel reports
++    /// them as `KEY_F21` and `KEY_F22`.
++    pub const KEY_PAGE_191: u16 = 191;
++    pub const KEY_PAGE_192: u16 = 192;
+     pub const SYN_REPORT: u16 = 0;
+     /// Ends one contact inside a frame on a controller that reports contacts
+     /// as an anonymous list rather than in numbered slots.
+@@ -1322,6 +1326,26 @@ pub mod mxcfb {
+     const _: [(); 28] = [(); std::mem::size_of::<MxcfbAltBufferData>()];
+     const _: [(); 72] = [(); std::mem::size_of::<MxcfbUpdateData>()];
+ 
++    /// The Mark 6 update descriptor, before dithering and quantisation.
++    ///
++    /// `mxcfb_update_data` as the i.MX6 `SoloLite` kernels declare it. The
++    /// Tolino Vision 5 answers this size and refuses the 72-byte one.
++    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++    #[repr(C)]
++    pub struct MxcfbUpdateDataV1 {
++        pub update_region: MxcfbRect,
++        pub waveform_mode: u32,
++        pub update_mode: u32,
++        pub update_marker: u32,
++        pub temp: i32,
++        pub flags: u32,
++        pub alt_buffer_data: MxcfbAltBufferData,
++    }
++
++    const _: [(); 64] = [(); std::mem::size_of::<MxcfbUpdateDataV1>()];
++
++    pub const MXCFB_SEND_UPDATE_V1: u64 = iow(b'F', 0x2e, 64);
++
+     pub const MXCFB_SEND_UPDATE: u64 = iow(b'F', 0x2e, 72);
+     pub const MXCFB_WAIT_FOR_UPDATE_COMPLETE: u64 = iowr(b'F', 0x2f, 8);
+ 
+@@ -1343,6 +1367,16 @@ pub mod mxcfb {
+         mutating_ioctl(file, MXCFB_SEND_UPDATE, update)
+     }
+ 
++    /// Submits an EPDC update to a driver that takes the 64-byte descriptor.
++    ///
++    /// # Errors
++    ///
++    /// Returns the kernel error from `MXCFB_SEND_UPDATE_V1`.
++    #[cfg(feature = "device-write")]
++    pub fn send_update_v1(file: &File, update: &mut MxcfbUpdateDataV1) -> io::Result<()> {
++        mutating_ioctl(file, MXCFB_SEND_UPDATE_V1, update)
++    }
++
+     /// Waits for the EPDC marker and returns its collision-test result.
+     ///
+     /// # Errors
+@@ -1590,7 +1624,13 @@ pub mod sandbox {
+                 return Err(io::Error::last_os_error());
+             }
+             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+-                return Err(io::Error::last_os_error());
++                // Linux before 3.5 has neither this ceiling nor the seccomp
++                // filter that depends on it. The jail holds no setuid file to
++                // gain privileges from, so only the unknown option is let by.
++                let error = io::Error::last_os_error();
++                if error.raw_os_error() != Some(libc::EINVAL) {
++                    return Err(error);
++                }
+             }
+             let filter = install_filter(&self.program);
+             #[cfg(target_arch = "arm")]
+@@ -1617,6 +1657,15 @@ pub mod sandbox {
+             {
+                 return Err(io::Error::last_os_error());
+             }
++            // After the identity drop, which clears it. The parent this names
++            // is the tracing thread, so the application ends with its tracer
++            // on kernels that predate `PTRACE_O_EXITKILL`.
++            #[cfg(target_arch = "arm")]
++            if self.trace_syscalls
++                && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0
++            {
++                return Err(io::Error::last_os_error());
++            }
+             Ok(())
+         }
+     }
+@@ -1773,9 +1822,19 @@ pub mod sandbox {
+             | libc::PTRACE_O_TRACEFORK
+             | libc::PTRACE_O_TRACEVFORK
+             | libc::PTRACE_O_TRACECLONE
+-            | libc::PTRACE_O_TRACEEXIT
+-            | libc::PTRACE_O_EXITKILL;
+-        ptrace_value(libc::PTRACE_SETOPTIONS, pid, options)?;
++            | libc::PTRACE_O_TRACEEXIT;
++        // `PTRACE_O_EXITKILL` arrived in Linux 3.8. Without it the parent
++        // death signal set in `Sandbox::enter` ends an orphaned tracee.
++        match ptrace_value(
++            libc::PTRACE_SETOPTIONS,
++            pid,
++            options | libc::PTRACE_O_EXITKILL,
++        ) {
++            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
++                ptrace_value(libc::PTRACE_SETOPTIONS, pid, options)?;
++            }
++            outcome => outcome?,
++        }
+         ptrace_syscall(pid, 0)?;
+         Ok(pid)
+     }
+@@ -1949,12 +2008,17 @@ pub mod sandbox {
+ 
+     #[cfg(all(target_os = "linux", target_arch = "arm"))]
+     fn syscall_is_denied(number: u32, first_argument: u32) -> bool {
+-        refused(
+-            &denied_syscalls(),
+-            number,
+-            first_argument,
+-            LOCAL_SOCKET_FAMILY,
+-        )
++        // Clearing the parent death signal would let a tracee outlive its
++        // tracer where the kernel has no `PTRACE_O_EXITKILL`.
++        let clears_death_signal = u32::try_from(libc::SYS_prctl).ok() == Some(number)
++            && u32::try_from(libc::PR_SET_PDEATHSIG).ok() == Some(first_argument);
++        clears_death_signal
++            || refused(
++                &denied_syscalls(),
++                number,
++                first_argument,
++                LOCAL_SOCKET_FAMILY,
++            )
+     }
+ 
+     #[cfg(all(target_os = "linux", target_arch = "arm"))]
+@@ -2052,6 +2116,67 @@ pub mod sandbox {
+         }
+     }
+ 
++    /// Gives a jail the two random devices where the kernel has no `getrandom`.
++    ///
++    /// Linux before 3.17 answers that call with `ENOSYS`, and the standard
++    /// library then opens `/dev/urandom` and `/dev/random`. An application
++    /// whose jail holds neither aborts at its first hash map. Kernels with
++    /// the call are left alone.
++    ///
++    /// # Errors
++    ///
++    /// Returns the operating system's error when a node cannot be created.
++    #[cfg(target_os = "linux")]
++    pub fn provide_random_devices(root: &Path) -> io::Result<()> {
++        // SAFETY: a zero-length request never touches the null buffer.
++        let answer = unsafe {
++            libc::syscall(
++                libc::SYS_getrandom,
++                std::ptr::null_mut::<libc::c_void>(),
++                0_usize,
++                0_u32,
++            )
++        };
++        if answer >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
++            return Ok(());
++        }
++        let devices = root.join("dev");
++        fs::create_dir_all(&devices)?;
++        permit(&devices, 0o755)?;
++        for (name, minor) in [("random", 8), ("urandom", 9)] {
++            let node = devices.join(name);
++            let path = CString::new(node.as_os_str().as_bytes())
++                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device path has NUL"))?;
++            let device = libc::makedev(1, minor);
++            // SAFETY: `path` is a live NUL-terminated string.
++            let made = unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o444, device) };
++            if made < 0 {
++                let error = io::Error::last_os_error();
++                if error.kind() != io::ErrorKind::AlreadyExists {
++                    return Err(error);
++                }
++            }
++            permit(&node, 0o444)?;
++        }
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    fn permit(path: &Path, mode: u32) -> io::Result<()> {
++        use std::os::unix::fs::PermissionsExt;
++        fs::set_permissions(path, fs::Permissions::from_mode(mode))
++    }
++
++    /// Other systems have no jail to furnish.
++    ///
++    /// # Errors
++    ///
++    /// Never fails.
++    #[cfg(not(target_os = "linux"))]
++    pub fn provide_random_devices(_root: &Path) -> io::Result<()> {
++        Ok(())
++    }
++
+     /// One classic BPF instruction, laid out as `struct sock_filter` is on
+     /// every Linux target. It is a type of this crate's own rather than the
+     /// libc one so the program can be assembled, read back and run on a
+@@ -4189,6 +4314,7 @@ mod tests {
+         assert_eq!(hwtcon::HWTCON_SEND_UPDATE, 0x4024_462e);
+         assert_eq!(hwtcon::HWTCON_WAIT_FOR_UPDATE_COMPLETE, 0xc008_462f);
+         assert_eq!(mxcfb::MXCFB_SEND_UPDATE, 0x4048_462e);
++        assert_eq!(mxcfb::MXCFB_SEND_UPDATE_V1, 0x4040_462e);
+         assert_eq!(mxcfb::MXCFB_WAIT_FOR_UPDATE_COMPLETE, 0xc008_462f);
+         assert_eq!(ior(b'E', 0x75, 24), 0x8018_4575);
+         assert_eq!(iow(b'F', 0x2e, 36), 0x4024_462e);
+@@ -4250,6 +4376,14 @@ mod tests {
+         assert_eq!(offset_of!(mxcfb::MxcfbUpdateData, quant_bit), 40);
+         assert_eq!(offset_of!(mxcfb::MxcfbUpdateData, alt_buffer_data), 44);
+ 
++        assert_eq!(offset_of!(mxcfb::MxcfbUpdateDataV1, update_region), 0);
++        assert_eq!(offset_of!(mxcfb::MxcfbUpdateDataV1, waveform_mode), 16);
++        assert_eq!(offset_of!(mxcfb::MxcfbUpdateDataV1, update_mode), 20);
++        assert_eq!(offset_of!(mxcfb::MxcfbUpdateDataV1, update_marker), 24);
++        assert_eq!(offset_of!(mxcfb::MxcfbUpdateDataV1, temp), 28);
++        assert_eq!(offset_of!(mxcfb::MxcfbUpdateDataV1, flags), 32);
++        assert_eq!(offset_of!(mxcfb::MxcfbUpdateDataV1, alt_buffer_data), 36);
++
+         assert_eq!(offset_of!(mxcfb::MxcfbAltBufferData, phys_addr), 0);
+         assert_eq!(offset_of!(mxcfb::MxcfbAltBufferData, width), 4);
+         assert_eq!(offset_of!(mxcfb::MxcfbAltBufferData, height), 8);
+diff --git a/crates/kobo-hal/src/display.rs b/crates/kobo-hal/src/display.rs
+index fee6f00..72416c9 100644
+--- a/crates/kobo-hal/src/display.rs
++++ b/crates/kobo-hal/src/display.rs
+@@ -720,6 +720,13 @@ impl DisplaySession {
+                 let elapsed = started.elapsed();
+                 (result.map(|()| update.waveform_mode), elapsed)
+             }
++            Backend::MxcfbV1 => {
++                let mut update = plan.mxcfb_v1_update_data(marker);
++                let started = Instant::now();
++                let result = mxcfb::send_update_v1(&self.framebuffer, &mut update);
++                let elapsed = started.elapsed();
++                (result.map(|()| update.waveform_mode), elapsed)
++            }
+         };
+         match translated {
+             Ok(translated_waveform) => {
+@@ -776,7 +783,7 @@ impl DisplaySession {
+                 };
+                 hwtcon::wait_for_update_complete(&self.framebuffer, &mut wait)?;
+             }
+-            Backend::Mxcfb => {
++            Backend::Mxcfb | Backend::MxcfbV1 => {
+                 // Bounded, because some i.MX6SLL drivers hold this call for
+                 // about five seconds after the update has finished. Giving up
+                 // early treats the update as done, which at worst lets the
+@@ -1677,7 +1684,7 @@ mod tests {
+                     hwtcon::WAVEFORM_GL16,
+                     hwtcon::WAVEFORM_DU,
+                 ],
+-                crate::refresh::Backend::Mxcfb => [
++                crate::refresh::Backend::Mxcfb | crate::refresh::Backend::MxcfbV1 => [
+                     mxcfb::WAVEFORM_GC16,
+                     mxcfb::WAVEFORM_GL16,
+                     mxcfb::WAVEFORM_DU,
+@@ -1710,6 +1717,14 @@ mod tests {
+                                 mxcfb::UPDATE_MODE_PARTIAL,
+                             )
+                         }
++                        crate::refresh::Backend::MxcfbV1 => {
++                            let update = plan.mxcfb_v1_update_data(0x4000_0001);
++                            (
++                                update.waveform_mode,
++                                update.update_mode,
++                                mxcfb::UPDATE_MODE_PARTIAL,
++                            )
++                        }
+                     };
+                     assert!(
+                         allowed.contains(&waveform),
+diff --git a/crates/kobo-hal/src/display/observation.rs b/crates/kobo-hal/src/display/observation.rs
+index da9d0d6..53c843b 100644
+--- a/crates/kobo-hal/src/display/observation.rs
++++ b/crates/kobo-hal/src/display/observation.rs
+@@ -89,6 +89,7 @@ impl RefreshObservation {
+         let backend = match request.backend {
+             Backend::Hwtcon => "hwtcon",
+             Backend::Mxcfb => "mxcfb-v2",
++            Backend::MxcfbV1 => "mxcfb-v1",
+         };
+         let region = request.applied.region;
+         format!(
+diff --git a/crates/kobo-hal/src/frontlight.rs b/crates/kobo-hal/src/frontlight.rs
+index 150c81f..6f3916e 100644
+--- a/crates/kobo-hal/src/frontlight.rs
++++ b/crates/kobo-hal/src/frontlight.rs
+@@ -468,6 +468,33 @@ mod tests {
+         path
+     }
+ 
++    /// The four controls of a Tolino Vision 5, as read off one. The two bank
++    /// controls and the unused MSP430 light must not win over the aggregate.
++    #[test]
++    fn the_vision_5_light_is_driven_through_its_aggregate() {
++        let root = scratch("vision-5");
++        control(&root, "lm3630a_led", "15", "100");
++        banks(&root, "lm3630a_led", "0", "10");
++        control(&root, "lm3630a_leda", "140", "255");
++        control(&root, "lm3630a_ledb", "0", "255");
++        control(&root, "mxc_msp430_fl.0", "15", "100");
++        let light = Frontlight::open_in(&root).unwrap();
++        light.set(40).unwrap();
++        assert_eq!(
++            super::read_number(&root.join("lm3630a_led/brightness")),
++            Some(40)
++        );
++        assert_eq!(
++            super::read_number(&root.join("lm3630a_leda/brightness")),
++            Some(140)
++        );
++        assert_eq!(
++            super::read_number(&root.join("mxc_msp430_fl.0/brightness")),
++            Some(15)
++        );
++        fs::remove_dir_all(root).unwrap();
++    }
++
+     #[test]
+     fn restoration_keeps_the_exact_driver_value_instead_of_a_rounded_percentage() {
+         let root = scratch("raw-restore");
+diff --git a/crates/kobo-hal/src/gpio.rs b/crates/kobo-hal/src/gpio.rs
+index 3db3c99..1496219 100644
+--- a/crates/kobo-hal/src/gpio.rs
++++ b/crates/kobo-hal/src/gpio.rs
+@@ -50,9 +50,11 @@ const POWER_DEVICE_NAME: &str = "bd71828-pwrkey";
+ /// assignment happens where the pose is known, not here.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Button {
+-    /// The page key the kernel reports as code 193.
++    /// The page key the kernel reports as code 193, or 191 on the Tolino
++    /// Vision 5. That the lower code is the same key there is not measured.
+     Page193,
+-    /// The page key the kernel reports as code 194.
++    /// The page key the kernel reports as code 194, or 192 on the Tolino
++    /// Vision 5.
+     Page194,
+     Power,
+ }
+@@ -104,10 +106,17 @@ pub enum GpioEvent {
+ #[must_use]
+ pub fn decode(event: InputEvent32) -> Option<GpioEvent> {
+     match (event.kind, event.code) {
+-        (input::EV_KEY, input::KEY_PAGE_193 | input::KEY_PAGE_194 | input::KEY_POWER) => {
++        (
++            input::EV_KEY,
++            input::KEY_PAGE_191
++            | input::KEY_PAGE_192
++            | input::KEY_PAGE_193
++            | input::KEY_PAGE_194
++            | input::KEY_POWER,
++        ) => {
+             let button = match event.code {
+-                input::KEY_PAGE_193 => Button::Page193,
+-                input::KEY_PAGE_194 => Button::Page194,
++                input::KEY_PAGE_191 | input::KEY_PAGE_193 => Button::Page193,
++                input::KEY_PAGE_192 | input::KEY_PAGE_194 => Button::Page194,
+                 _ => Button::Power,
+             };
+             match event.value {
+@@ -365,6 +374,19 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn the_vision_5_page_keys_decode_in_the_same_order() {
++        for (code, button) in [(191, Button::Page193), (192, Button::Page194)] {
++            assert_eq!(
++                decode(key(code, 1)),
++                Some(GpioEvent::Button {
++                    button,
++                    pressed: true
++                })
++            );
++        }
++    }
++
+     #[test]
+     fn the_power_button_decodes() {
+         assert_eq!(
+diff --git a/crates/kobo-hal/src/lib.rs b/crates/kobo-hal/src/lib.rs
+index 653330a..e8bd9f8 100644
+--- a/crates/kobo-hal/src/lib.rs
++++ b/crates/kobo-hal/src/lib.rs
+@@ -70,5 +70,14 @@ pub use refresh::{Backend, Rect, RefreshIntent, RefreshPlan, UpdateMarker};
+ pub use surface::{read_region, RegionPlacement, RegionSnapshot, SurfaceError, SurfaceGeometry};
+ pub use touch::{ContactReporting, InputEvent32, TouchDecoder, TouchEvent};
+ 
++/// Whether Cobalt runs as its own system, with no stock reader beside it.
++///
++/// Set by the init of an image that starts Cobalt directly. Nothing is there
++/// to stop, to restart or to read an identity from.
++#[must_use]
++pub fn standalone() -> bool {
++    std::env::var_os("COBALT_STANDALONE").is_some_and(|value| value == "1")
++}
++
+ #[cfg(feature = "device-write")]
+ mod wifi_process;
+diff --git a/crates/kobo-hal/src/probe.rs b/crates/kobo-hal/src/probe.rs
+index 348fae5..693d826 100644
+--- a/crates/kobo-hal/src/probe.rs
++++ b/crates/kobo-hal/src/probe.rs
+@@ -1,5 +1,5 @@
+ use kobo_abi::{fb, input};
+-use kobo_profile::{Bitfield, DeviceSnapshot, FramebufferSnapshot, TouchSnapshot};
++use kobo_profile::{vision5, Bitfield, DeviceSnapshot, FramebufferSnapshot, TouchSnapshot};
+ use std::error::Error;
+ use std::fmt;
+ use std::fs::{self, File};
+@@ -39,12 +39,21 @@ impl Error for ProbeError {
+ /// touch device remains part of the snapshot so the doctor can report unknown
+ /// hardware read-only.
+ pub fn probe_device() -> Result<DeviceSnapshot, ProbeError> {
+-    let compatible = device_tree_compatible();
+-    let model = read_nul_string(&[
++    let mut compatible = device_tree_compatible();
++    let mut model = read_nul_string(&[
+         "/sys/firmware/devicetree/base/model",
+         "/proc/device-tree/model",
+         "/sys/devices/soc0/machine",
+     ]);
++    if compatible.is_empty() && runs_on_vision5() {
++        compatible = vec![vision5::COMPATIBLE.to_owned()];
++        model = Some(vision5::MODEL.to_owned());
++    }
++    let identity = if compatible == [vision5::COMPATIBLE] && crate::standalone() {
++        probe_identity_or(STANDALONE_VERSION)
++    } else {
++        probe_identity()
++    };
+ 
+     let framebuffer = probe_framebuffer(Path::new("/dev/fb0"))?;
+     let touch = discover_touch_path("/proc/bus/input/devices")
+@@ -56,10 +65,29 @@ pub fn probe_device() -> Result<DeviceSnapshot, ProbeError> {
+         model,
+         framebuffer: Some(framebuffer),
+         touch,
+-        identity: probe_identity(),
++        identity,
+     })
+ }
+ 
++/// The version line a Vision 5 without the Kobo software is given: the board
++/// name where a serial goes, a release branch for consent to be recorded
++/// against, and the product id.
++const STANDALONE_VERSION: &str = "E70K00,3.0.35,4.38.0,3.0.35,3.0.35,\
++    00000000-0000-0000-0000-000000000684";
++
++/// Identifies the Vision 5 where the kernel publishes no device tree.
++///
++/// `COBALT_DEVICE=vision5` stands in for the command line of an image booted
++/// with its own. The processor has to match either way.
++fn runs_on_vision5() -> bool {
++    let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
++    vision5::is_vision5(
++        &read("/proc/cmdline"),
++        &read("/proc/cpuinfo"),
++        std::env::var_os("COBALT_DEVICE").is_some_and(|value| value == "vision5"),
++    )
++}
++
+ /// The device tree's compatible list, most specific first, or nothing when
+ /// the kernel publishes none.
+ fn device_tree_compatible() -> Vec<String> {
+@@ -75,8 +103,18 @@ fn device_tree_compatible() -> Vec<String> {
+ /// read-only doctor still works on an unknown device.
+ fn probe_identity() -> kobo_profile::IdentitySnapshot {
+     let version = fs::read_to_string("/mnt/onboard/.kobo/version").ok();
++    identity_from(version.as_deref())
++}
++
++/// The same, with a version line for a system that has no Kobo version file.
++fn probe_identity_or(version: &str) -> kobo_profile::IdentitySnapshot {
++    let found = fs::read_to_string("/mnt/onboard/.kobo/version").ok();
++    identity_from(found.as_deref().or(Some(version)))
++}
++
++fn identity_from(version: Option<&str>) -> kobo_profile::IdentitySnapshot {
+     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+-    kobo_profile::IdentitySnapshot::parse(version.as_deref(), kernel.as_deref())
++    kobo_profile::IdentitySnapshot::parse(version, kernel.as_deref())
+ }
+ 
+ fn probe_framebuffer(path: &Path) -> Result<FramebufferSnapshot, ProbeError> {
+@@ -384,6 +422,18 @@ mod tests {
+         assert!(super::discover_touch_path_from(fixture, 32).is_none());
+     }
+ 
++    #[test]
++    fn the_standalone_version_line_reads_as_a_vision_5() {
++        let identity =
++            kobo_profile::IdentitySnapshot::parse(Some(super::STANDALONE_VERSION), None);
++        assert_eq!(identity.serial_prefix.as_deref(), Some("E70K"));
++        assert_eq!(identity.firmware_version.as_deref(), Some("4.38.0"));
++        assert_eq!(
++            identity.device_code,
++            Some(kobo_profile::vision5::DEVICE_CODE)
++        );
++    }
++
+     #[test]
+     fn finds_cypress_touch_handler() {
+         let fixture = "I: Bus=0018 Vendor=0000 Product=0000 Version=0000\n\
+diff --git a/crates/kobo-hal/src/refresh.rs b/crates/kobo-hal/src/refresh.rs
+index d978f0b..581bc77 100644
+--- a/crates/kobo-hal/src/refresh.rs
++++ b/crates/kobo-hal/src/refresh.rs
+@@ -15,6 +15,8 @@ pub enum Backend {
+     Hwtcon,
+     /// i.MX6 EPDC, as on the Mark 7 devices.
+     Mxcfb,
++    /// i.MX6 EPDC with the 64-byte update, as on the Tolino Vision 5.
++    MxcfbV1,
+ }
+ 
+ impl Backend {
+@@ -48,6 +50,7 @@ impl Backend {
+         match controller {
+             FramebufferController::Hwtcon => Self::Hwtcon,
+             FramebufferController::MxcfbV2 => Self::Mxcfb,
++            FramebufferController::MxcfbV1 => Self::MxcfbV1,
+         }
+     }
+ 
+@@ -75,7 +78,7 @@ impl Backend {
+                     hwtcon::WAVEFORM_GC16
+                 }
+             },
+-            Self::Mxcfb => match intent {
++            Self::Mxcfb | Self::MxcfbV1 => match intent {
+                 RefreshIntent::FastFeedback => mxcfb::WAVEFORM_DU,
+                 RefreshIntent::TextContent => mxcfb::WAVEFORM_GL16,
+                 RefreshIntent::QualityContent | RefreshIntent::ColourContent => {
+@@ -282,6 +285,34 @@ impl RefreshPlan {
+             },
+         }
+     }
++
++    /// The same plan for the driver that takes the 64-byte descriptor.
++    ///
++    /// Its waveform numbers are the ones [`Self::mxcfb_update_data`] uses. The
++    /// one difference is that this driver runs a partial `GC16` as `GL16`,
++    /// which leaves the ghosting a quality update is there to clear, so a
++    /// quality update always goes out as a full one.
++    #[must_use]
++    pub fn mxcfb_v1_update_data(self, marker: u32) -> mxcfb::MxcfbUpdateDataV1 {
++        let quality = matches!(
++            self.intent,
++            RefreshIntent::QualityContent | RefreshIntent::ColourContent
++        );
++        let update = Self {
++            full: self.full || quality,
++            ..self
++        }
++        .mxcfb_update_data(marker);
++        mxcfb::MxcfbUpdateDataV1 {
++            update_region: update.update_region,
++            waveform_mode: update.waveform_mode,
++            update_mode: update.update_mode,
++            update_marker: update.update_marker,
++            temp: update.temp,
++            flags: update.flags,
++            alt_buffer_data: update.alt_buffer_data,
++        }
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -461,6 +492,44 @@ mod tests {
+         assert_eq!(update.alt_buffer_data, mxcfb::MxcfbAltBufferData::default());
+     }
+ 
++    #[test]
++    fn a_quality_update_on_the_64_byte_interface_is_always_full() {
++        let region = Rect {
++            x: 8,
++            y: 16,
++            width: 32,
++            height: 48,
++        };
++        for (intent, waveform, mode) in [
++            (
++                RefreshIntent::FastFeedback,
++                mxcfb::WAVEFORM_DU,
++                mxcfb::UPDATE_MODE_PARTIAL,
++            ),
++            (
++                RefreshIntent::TextContent,
++                mxcfb::WAVEFORM_GL16,
++                mxcfb::UPDATE_MODE_PARTIAL,
++            ),
++            (
++                RefreshIntent::QualityContent,
++                mxcfb::WAVEFORM_GC16,
++                mxcfb::UPDATE_MODE_FULL,
++            ),
++        ] {
++            let plan = RefreshPlan::new(region, intent, false, 1264, 1680).expect("on screen");
++            let update = plan.mxcfb_v1_update_data(7);
++            assert_eq!(update.waveform_mode, waveform, "{intent:?}");
++            assert_eq!(update.update_mode, mode, "{intent:?}");
++            assert_eq!(plan.waveform(Backend::MxcfbV1), waveform, "{intent:?}");
++            assert_eq!(update.update_region.left, 8);
++            assert_eq!(update.update_region.top, 16);
++            assert_eq!(update.update_marker, 7);
++            assert_eq!(update.temp, mxcfb::TEMP_USE_AMBIENT);
++            assert_eq!(update.alt_buffer_data, mxcfb::MxcfbAltBufferData::default());
++        }
++    }
++
+     #[test]
+     fn only_a_colour_update_sets_hwtcon_flags() {
+         let region = Rect {
+diff --git a/crates/kobo-hal/src/surface.rs b/crates/kobo-hal/src/surface.rs
+index b43e0b3..e7cf9e8 100644
+--- a/crates/kobo-hal/src/surface.rs
++++ b/crates/kobo-hal/src/surface.rs
+@@ -64,6 +64,9 @@ fn write_all_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<()> {
+ /// Bytes per pixel required by every supported Kobo surface.
+ pub const SUPPORTED_BYTES_PER_PIXEL: usize = 4;
+ 
++/// Bytes per pixel of the 5-6-5 surface the Tolino Vision 5 has instead.
++pub const RGB565_BYTES_PER_PIXEL: usize = 2;
++
+ /// Byte index of the alpha channel inside a supported pixel.
+ ///
+ /// The verified Clara BW surface reports red/green/blue/alpha at bit offsets
+@@ -140,7 +143,7 @@ impl std::fmt::Display for SurfaceError {
+     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+             Self::UnsupportedPixelFormat => {
+-                formatter.write_str("surface is not 32-bit four-byte pixels")
++                formatter.write_str("surface is not 32-bit or 16-bit pixels")
+             }
+             Self::InconsistentGeometry => {
+                 formatter.write_str("surface stride or length is inconsistent with its resolution")
+@@ -182,11 +185,11 @@ impl RegionPlacement {
+     /// Returns an error when the pixel format is unsupported, the geometry is
+     /// self-inconsistent, or the region leaves the screen or the framebuffer.
+     pub fn new(geometry: SurfaceGeometry, region: Rect) -> Result<Self, SurfaceError> {
+-        let bytes_per_pixel = usize::try_from(geometry.bits_per_pixel)
+-            .ok()
+-            .filter(|bits| *bits == SUPPORTED_BYTES_PER_PIXEL * 8)
+-            .map(|_| SUPPORTED_BYTES_PER_PIXEL)
+-            .ok_or(SurfaceError::UnsupportedPixelFormat)?;
++        let bytes_per_pixel = match geometry.bits_per_pixel {
++            32 => SUPPORTED_BYTES_PER_PIXEL,
++            16 => RGB565_BYTES_PER_PIXEL,
++            _ => return Err(SurfaceError::UnsupportedPixelFormat),
++        };
+ 
+         let stride = u64::from(geometry.stride);
+         let visible_row_bytes = u64::from(geometry.width)
+@@ -254,6 +257,11 @@ impl RegionPlacement {
+         self.row_bytes
+     }
+ 
++    /// Whether the region holds 16-bit pixels, which have no alpha byte.
++    fn is_rgb565(&self) -> bool {
++        self.row_bytes == (self.region.width as usize).saturating_mul(RGB565_BYTES_PER_PIXEL)
++    }
++
+     #[must_use]
+     pub fn total_bytes(&self) -> usize {
+         self.row_bytes.saturating_mul(self.region.height as usize)
+@@ -294,8 +302,9 @@ impl RegionSnapshot {
+     #[must_use]
+     pub fn inverted_rgb(&self) -> Self {
+         let mut pixels = self.pixels.clone();
++        let without_alpha = self.placement.is_rgb565();
+         for (index, byte) in pixels.iter_mut().enumerate() {
+-            if index % SUPPORTED_BYTES_PER_PIXEL != ALPHA_BYTE_INDEX {
++            if without_alpha || index % SUPPORTED_BYTES_PER_PIXEL != ALPHA_BYTE_INDEX {
+                 *byte = !*byte;
+             }
+         }
+@@ -322,7 +331,8 @@ impl RegionSnapshot {
+     /// image across the whole screen.
+     ///
+     /// Each grayscale value is expanded to the panel's 32-bit format with equal
+-    /// red, green, and blue and an opaque alpha byte.
++    /// red, green, and blue and an opaque alpha byte, or packed to 5-6-5 on a
++    /// 16-bit surface.
+     ///
+     /// # Errors
+     ///
+@@ -339,6 +349,15 @@ impl RegionSnapshot {
+             return Err(SurfaceError::RegionMismatch);
+         }
+         let mut pixels = vec![0_u8; placement.total_bytes()];
++        if placement.is_rgb565() {
++            for (pixel, gray) in pixels
++                .chunks_exact_mut(RGB565_BYTES_PER_PIXEL)
++                .zip(gray.iter().copied())
++            {
++                pixel.copy_from_slice(&rgb565(gray).to_le_bytes());
++            }
++            return Ok(Self { placement, pixels });
++        }
+         for (pixel, gray) in pixels
+             .chunks_exact_mut(SUPPORTED_BYTES_PER_PIXEL)
+             .zip(gray.iter().copied())
+@@ -395,6 +414,9 @@ impl RegionSnapshot {
+         order: ChannelOrder,
+     ) -> Result<Self, SurfaceError> {
+         let placement = RegionPlacement::new(geometry, region)?;
++        if placement.is_rgb565() {
++            return Err(SurfaceError::UnsupportedPixelFormat);
++        }
+         let row_bytes = (region.width as usize).saturating_mul(3);
+         let mut pixels = vec![0_u8; placement.total_bytes()];
+         let mut targets = pixels.chunks_exact_mut(placement.row_bytes);
+@@ -421,6 +443,12 @@ impl RegionSnapshot {
+     }
+ }
+ 
++/// One grey level as a 5-6-5 pixel, red in the top bits.
++fn rgb565(gray: u8) -> u16 {
++    let gray = u16::from(gray);
++    ((gray >> 3) << 11) | ((gray >> 2) << 5) | (gray >> 3)
++}
++
+ /// Reads the exact bytes of `region`.
+ ///
+ /// # Errors
+@@ -677,6 +705,76 @@ mod tests {
+         );
+     }
+ 
++    const VISION_5: SurfaceGeometry = SurfaceGeometry {
++        width: 1264,
++        height: 1680,
++        stride: 2560,
++        bits_per_pixel: 16,
++        memory_length: 13_762_560,
++    };
++
++    #[test]
++    fn a_16_bit_surface_is_placed_by_its_padded_stride() {
++        let region = Rect {
++            x: 3,
++            y: 5,
++            width: 7,
++            height: 2,
++        };
++        let placement = RegionPlacement::new(VISION_5, region).expect("inside");
++        assert_eq!(placement.row_bytes(), 14);
++        assert_eq!(placement.total_bytes(), 28);
++        assert_eq!(placement.row_offset(0), Some(5 * 2560 + 3 * 2));
++        assert_eq!(placement.row_offset(1), Some(6 * 2560 + 3 * 2));
++        // Sixteen pixels of padding end every row, so a full-width region is
++        // still written row by row.
++        let full = Rect {
++            x: 0,
++            y: 0,
++            width: 1264,
++            height: 1680,
++        };
++        assert!(!RegionPlacement::new(VISION_5, full)
++            .expect("inside")
++            .is_contiguous());
++    }
++
++    #[test]
++    fn grayscale_packs_to_565_little_endian() {
++        let region = Rect {
++            x: 0,
++            y: 0,
++            width: 4,
++            height: 1,
++        };
++        let snapshot =
++            RegionSnapshot::from_grayscale(VISION_5, region, &[0, 0x11, 0x80, 255]).expect("built");
++        // 0x11 is 2/4/2 and 0x80 is 16/32/16 in the three fields.
++        assert_eq!(
++            snapshot.pixels(),
++            [0x00, 0x00, 0x82, 0x10, 0x10, 0x84, 0xff, 0xff]
++        );
++        let inverted = snapshot.inverted_rgb();
++        assert_eq!(inverted.pixels()[..2], [0xff, 0xff]);
++        assert_eq!(inverted.pixels()[6..], [0x00, 0x00]);
++        assert!(inverted.inverted_rgb().matches(&snapshot));
++    }
++
++    #[test]
++    fn colour_rows_are_refused_on_a_16_bit_surface() {
++        let region = Rect {
++            x: 0,
++            y: 0,
++            width: 1,
++            height: 1,
++        };
++        let order = ChannelOrder::from_profile(&LIBRA_2_388).expect("resolves");
++        assert!(matches!(
++            RegionSnapshot::from_rgb(VISION_5, region, &[1, 2, 3], order),
++            Err(SurfaceError::UnsupportedPixelFormat)
++        ));
++    }
++
+     #[test]
+     fn rejects_regions_that_leave_the_screen() {
+         for region in [
+@@ -721,7 +819,7 @@ mod tests {
+     #[test]
+     fn rejects_unsupported_or_inconsistent_surfaces() {
+         let mut geometry = CLARA;
+-        geometry.bits_per_pixel = 16;
++        geometry.bits_per_pixel = 24;
+         assert!(matches!(
+             RegionPlacement::new(
+                 geometry,
+diff --git a/crates/kobo-profile/src/lib.rs b/crates/kobo-profile/src/lib.rs
+index 3fa2d60..5134189 100644
+--- a/crates/kobo-profile/src/lib.rs
++++ b/crates/kobo-profile/src/lib.rs
+@@ -5,6 +5,7 @@ use std::fmt;
+ pub mod calibration;
+ pub mod observation;
+ pub mod provisional;
++pub mod vision5;
+ 
+ /// Which panel-controller interface the device's framebuffer speaks.
+ ///
+@@ -17,6 +18,8 @@ pub enum FramebufferController {
+     Hwtcon,
+     /// The i.MX6 EPDC v2 interface (72-byte update struct).
+     MxcfbV2,
++    /// The first i.MX6 EPDC interface (64-byte update struct, 16-bit pixels).
++    MxcfbV1,
+ }
+ 
+ /// How a reader's front light controls are wired, and so which one sets the
+@@ -2339,11 +2342,15 @@ fn validate_pixel_format(
+         profile.alpha,
+     );
+     let valid_length = |len| len == 8 || len == 0;
+-    if !valid_length(framebuffer.red.length)
+-        || !valid_length(framebuffer.green.length)
+-        || !valid_length(framebuffer.blue.length)
+-        || !valid_length(framebuffer.alpha.length)
+-    {
++    let confirmed = if profile.framebuffer_controller == FramebufferController::MxcfbV1 {
++        vision5::is_rgb565(framebuffer)
++    } else {
++        valid_length(framebuffer.red.length)
++            && valid_length(framebuffer.green.length)
++            && valid_length(framebuffer.blue.length)
++            && valid_length(framebuffer.alpha.length)
++    };
++    if !confirmed {
+         blockers.push(format!(
+             "unconfirmed framebuffer bitfields R{:?} G{:?} B{:?} A{:?}",
+             framebuffer.red, framebuffer.green, framebuffer.blue, framebuffer.alpha
+diff --git a/crates/kobo-profile/src/provisional.rs b/crates/kobo-profile/src/provisional.rs
+index f6b8c12..9b5463e 100644
+--- a/crates/kobo-profile/src/provisional.rs
++++ b/crates/kobo-profile/src/provisional.rs
+@@ -18,7 +18,7 @@
+ //! qualified display ABI evidence; consent cannot qualify an unknown driver.
+ 
+ use crate::{
+-    firmware_branch, CompletionWait, DeviceProfile, DeviceSnapshot, FramebufferController,
++    firmware_branch, vision5, CompletionWait, DeviceProfile, DeviceSnapshot, FramebufferController,
+     GeometryRule, LightLayout, TouchMapping, TouchTransform, SUPPORTED_PROFILES,
+ };
+ 
+@@ -67,6 +67,9 @@ pub fn profile_from_probe(
+         ));
+     }
+     let controller = controller_for(&snapshot.compatible, &framebuffer.id)?;
++    if controller == FramebufferController::MxcfbV1 {
++        vision5::check_framebuffer(framebuffer)?;
++    }
+ 
+     let profile = DeviceProfile {
+         id: PROVISIONAL_ID,
+@@ -150,7 +153,11 @@ pub fn profile_from_probe(
+         front_light: LightLayout::from_compatible(&snapshot.compatible),
+         // Which end of a warmth control is the warm one cannot be probed, so
+         // a reader nobody has looked at keeps the warmth its owner set.
+-        warmth: crate::Warmth::Unmapped,
++        warmth: if controller == FramebufferController::MxcfbV1 {
++            vision5::WARMTH
++        } else {
++            crate::Warmth::Unmapped
++        },
+     };
+     Ok(Box::leak(Box::new(profile)))
+ }
+@@ -267,6 +274,9 @@ fn controller_for(
+     compatible: &[String],
+     framebuffer_id: &str,
+ ) -> Result<FramebufferController, String> {
++    if compatible == [vision5::COMPATIBLE] && framebuffer_id == "mxc_epdc_fb" {
++        return Ok(FramebufferController::MxcfbV1);
++    }
+     if let Some(family) = UnsupportedFamily::from_compatible(compatible) {
+         return Err(family.reason().to_owned());
+     }
+diff --git a/crates/kobo-profile/src/vision5.rs b/crates/kobo-profile/src/vision5.rs
+new file mode 100644
+index 0000000..ceb6413
+--- /dev/null
++++ b/crates/kobo-profile/src/vision5.rs
+@@ -0,0 +1,204 @@
++//! The Tolino Vision 5 (E70K00), whose stock kernel has no device tree.
++//!
++//! Linux 3.0.35 on the i.MX6 `SoloLite` describes this board through the boot
++//! command line and `/proc/cpuinfo` instead. The probe reads both and names
++//! the board with [`COMPATIBLE`], a token no device tree carries, so a mainline
++//! kernel's `fsl,imx6sl` still meets the refusal it always has.
++//!
++//! The numbers were read off a stock 16.2.0 reader on 2026-12-26. Its colour
++//! bitfields, visual and memory length were not captured, so the bitfields are
++//! checked against the format rather than recorded, and the profile stays
++//! provisional.
++
++use crate::{FramebufferSnapshot, Warmth};
++
++/// The compatible token the probe gives this board.
++pub const COMPATIBLE: &str = "tolino,vision5-e70k00";
++/// The model name the probe gives this board.
++pub const MODEL: &str = "Tolino Vision 5";
++/// The product id `FBInk`'s tables give a Vision 5 running Kobo software. No
++/// version file from one has been seen.
++pub const DEVICE_CODE: u16 = 684;
++/// The board token on the kernel command line.
++pub const BOARD_ARGUMENT: &str = "androidboot.hardware=E70K00";
++/// What `/proc/cpuinfo` calls the processor.
++pub const PROCESSOR: &str = "i.MX 6SoloLite";
++
++pub const WIDTH: u32 = 1264;
++pub const HEIGHT: u32 = 1680;
++pub const STRIDE: u32 = 2560;
++pub const BITS_PER_PIXEL: u32 = 16;
++
++/// 0 is the amber end. Inferred from the board file, which puts the warm lamps
++/// on bank A, and from bank A being the lit one while `color` read 0.
++pub const WARMTH: Warmth = Warmth::Balance {
++    warmest_at_zero: true,
++};
++
++/// Whether a kernel without a device tree is running on this board.
++///
++/// Both sources have to agree. `named_by_owner` stands in for the command line
++/// alone, for a RAM image booted with a different one.
++#[must_use]
++pub fn is_vision5(command_line: &str, processor: &str, named_by_owner: bool) -> bool {
++    let named = named_by_owner
++        || command_line
++            .split_ascii_whitespace()
++            .any(|argument| argument == BOARD_ARGUMENT);
++    named && processor.contains(PROCESSOR)
++}
++
++/// Whether the framebuffer packs opaque 5-6-5 pixels with red on top.
++#[must_use]
++pub fn is_rgb565(framebuffer: &FramebufferSnapshot) -> bool {
++    let field = |field: crate::Bitfield| (field.offset, field.length, field.msb_right);
++    framebuffer.bits_per_pixel == BITS_PER_PIXEL
++        && field(framebuffer.red) == (11, 5, 0)
++        && field(framebuffer.green) == (5, 6, 0)
++        && field(framebuffer.blue) == (0, 5, 0)
++        && framebuffer.alpha.length == 0
++}
++
++/// Refuses a framebuffer that is not the one this board was read with.
++///
++/// # Errors
++///
++/// Names the geometry found when it differs.
++pub fn check_framebuffer(framebuffer: &FramebufferSnapshot) -> Result<(), String> {
++    let found = (
++        framebuffer.width,
++        framebuffer.height,
++        framebuffer.stride,
++        framebuffer.x_offset,
++        framebuffer.y_offset,
++        framebuffer.rotation,
++    );
++    if found == (WIDTH, HEIGHT, STRIDE, 0, 0, 0) && is_rgb565(framebuffer) {
++        Ok(())
++    } else {
++        Err(format!(
++            "the framebuffer is not the Tolino Vision 5's: {framebuffer:?}"
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{is_rgb565, is_vision5, COMPATIBLE, MODEL};
++    use crate::provisional::profile_from_probe;
++    use crate::{
++        Bitfield, DeviceSnapshot, FramebufferController, FramebufferSnapshot, IdentitySnapshot,
++        LightLayout, TouchSnapshot, TouchTransform, Warmth, WRITE_EVIDENCE_PENDING,
++    };
++
++    const COMMAND_LINE: &str = "console=ttymxc0,115200 init=/init \
++        androidboot.hardware=E70K00 video=mxcepdcfb:E060SCM,bpp=16";
++    const CPUINFO: &str = "Processor\t: ARMv7 Processor rev 10 (v7l)\n\
++        Hardware\t: Freescale i.MX 6SoloLite NTX Board\n";
++
++    fn field(offset: u32, length: u32) -> Bitfield {
++        Bitfield {
++            offset,
++            length,
++            msb_right: 0,
++        }
++    }
++
++    fn snapshot() -> DeviceSnapshot {
++        DeviceSnapshot {
++            compatible: vec![COMPATIBLE.to_owned()],
++            model: Some(MODEL.to_owned()),
++            framebuffer: Some(FramebufferSnapshot {
++                id: "mxc_epdc_fb".to_owned(),
++                width: 1264,
++                height: 1680,
++                virtual_width: 1280,
++                virtual_height: 5376,
++                x_offset: 0,
++                y_offset: 0,
++                bits_per_pixel: 16,
++                grayscale: 0,
++                stride: 2560,
++                memory_length: 13_762_560,
++                kind: 0,
++                visual: 2,
++                rotation: 0,
++                red: field(11, 5),
++                green: field(5, 6),
++                blue: field(0, 5),
++                alpha: field(0, 0),
++            }),
++            touch: Some(TouchSnapshot {
++                path: "/dev/input/event1".to_owned(),
++                name: "cyttsp5_mt".to_owned(),
++                x_min: 0,
++                x_max: 1263,
++                y_min: 0,
++                y_max: 1679,
++            }),
++            identity: IdentitySnapshot {
++                serial_prefix: Some("E70K".into()),
++                firmware_version: Some("4.38.0".into()),
++                kernel_release: Some("3.0.35-gd4fd989-dirty".into()),
++                device_code: Some(super::DEVICE_CODE),
++            },
++        }
++    }
++
++    #[test]
++    fn the_board_needs_both_the_command_line_and_the_processor() {
++        assert!(is_vision5(COMMAND_LINE, CPUINFO, false));
++        assert!(!is_vision5("androidboot.hardware=E70K001", CPUINFO, false));
++        assert!(!is_vision5(COMMAND_LINE, "Hardware : i.MX 6SoloX", false));
++        assert!(is_vision5("console=ttymxc0", CPUINFO, true));
++        assert!(!is_vision5(COMMAND_LINE, "Hardware : i.MX 6SoloX", true));
++    }
++
++    #[test]
++    fn the_stock_kernel_gets_the_64_byte_interface_and_its_own_light() {
++        let snapshot = snapshot();
++        let profile = profile_from_probe(&snapshot, TouchTransform::Direct).expect("derivable");
++        assert_eq!(
++            profile.framebuffer_controller,
++            FramebufferController::MxcfbV1
++        );
++        assert_eq!(profile.pixels_per_inch, 300);
++        assert_eq!(profile.front_light, LightLayout::Aggregate);
++        assert_eq!(
++            profile.warmth,
++            Warmth::Balance {
++                warmest_at_zero: true
++            }
++        );
++        let report = profile.validate(&snapshot);
++        assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
++        assert_eq!(
++            report.write_blockers,
++            vec![WRITE_EVIDENCE_PENDING.to_owned()]
++        );
++    }
++
++    #[test]
++    fn another_framebuffer_under_the_same_name_is_refused() {
++        let refuse = |change: fn(&mut FramebufferSnapshot)| {
++            let mut snapshot = snapshot();
++            change(snapshot.framebuffer.as_mut().expect("present"));
++            assert!(profile_from_probe(&snapshot, TouchTransform::Direct).is_err());
++        };
++        refuse(|framebuffer| framebuffer.width = 1072);
++        refuse(|framebuffer| framebuffer.stride = 2528);
++        refuse(|framebuffer| framebuffer.y_offset = 1680);
++        refuse(|framebuffer| framebuffer.rotation = 1);
++        refuse(|framebuffer| framebuffer.bits_per_pixel = 32);
++        refuse(|framebuffer| framebuffer.red = field(0, 5));
++        refuse(|framebuffer| framebuffer.id = "hwtcon".to_owned());
++    }
++
++    #[test]
++    fn only_opaque_565_pixels_count() {
++        let mut framebuffer = snapshot().framebuffer.expect("present");
++        assert!(is_rgb565(&framebuffer));
++        framebuffer.alpha = field(15, 1);
++        assert!(!is_rgb565(&framebuffer));
++    }
++}
+diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
+index 41744b0..ac84f37 100644
+--- a/crates/kobod/src/device.rs
++++ b/crates/kobod/src/device.rs
+@@ -1659,8 +1659,16 @@ pub fn present(
+     }
+ 
+     // Everything that can fail happens before the reader is stopped.
+-    let reader = Reader::find().map_err(|error| error.to_string())?;
+-    wait_for_nickel_menu(reader.pid());
++    // A standalone system has no stock reader, so there is nothing to find,
++    // to stop or to hand back to, and every step about it is passed over.
++    let reader = if kobo_hal::standalone() {
++        trace("standalone: no stock reader to take over from");
++        None
++    } else {
++        let reader = Reader::find().map_err(|error| error.to_string())?;
++        wait_for_nickel_menu(reader.pid());
++        Some(reader)
++    };
+     // Taken now, while the menu that started this session is known to work,
+     // so the end of the session can undo its own interruption of NickelMenu
+     // and nothing else. See `kobo_hal::nickel_menu::Witness`.
+@@ -1675,9 +1683,11 @@ pub fn present(
+     state_builder
+         .create(&state)
+         .map_err(|error| format!("create private reader session: {error}"))?;
+-    reader
+-        .save(&state)
+-        .map_err(|error| format!("save reader description: {error}"))?;
++    if let Some(reader) = &reader {
++        reader
++            .save(&state)
++            .map_err(|error| format!("save reader description: {error}"))?;
++    }
+ 
+     // Recorded and guarded before the display is opened, because opening it
+     // is the first step that can wedge the panel: from here on a crash or a
+@@ -1770,7 +1780,10 @@ pub fn present(
+ 
+     // Without this the device reboots itself partway through the session, so a
+     // refusal here is fatal and the reader is left running.
+-    let suspended = Suspended::suspend(reader.environment("DBUS_SESSION_BUS_ADDRESS"))
++    let suspended = reader
++        .as_ref()
++        .map(|reader| Suspended::suspend(reader.environment("DBUS_SESSION_BUS_ADDRESS")))
++        .transpose()
+         .map_err(|error| format!("suspend the freeze watchdog: {error}"))?;
+ 
+     // The SoC's own counter gets the same treatment, and for the same span. It
+@@ -1788,12 +1801,14 @@ pub fn present(
+         .map_err(|error| format!("slacken the hardware watchdog: {error}"))?;
+ 
+     // The point of no return.
+-    trace("stopping the reader");
+-    wifi_trace.checkpoint(WifiTraceEvent::PreStop);
+-    reader
+-        .stop(STOP_GRACE)
+-        .map_err(|error| format!("stop the reader: {error}"))?;
+-    wifi_trace.checkpoint(WifiTraceEvent::NickelStopped);
++    if let Some(reader) = &reader {
++        trace("stopping the reader");
++        wifi_trace.checkpoint(WifiTraceEvent::PreStop);
++        reader
++            .stop(STOP_GRACE)
++            .map_err(|error| format!("stop the reader: {error}"))?;
++        wifi_trace.checkpoint(WifiTraceEvent::NickelStopped);
++    }
+     // The firmware goes on reporting hardware events to the reader that was
+     // just stopped. Read and dropped from here until it is started again.
+     let status_drain = kobo_hal::reader::StatusDrain::start();
+@@ -2133,6 +2148,25 @@ pub fn present(
+             }
+         };
+     }
++    // With no stock reader the session just ends. Whatever started Cobalt
++    // decides what runs next, and the reasons to reboot above are all about
++    // starting a reader that does not exist.
++    let (Some(reader), Some(suspended)) = (reader, suspended) else {
++        let restored = restore_screen(&display, &backup, whole_screen);
++        let _ignored = touch.release();
++        drop(touch);
++        drop(display);
++        watchdog.disarm();
++        drop(teardown);
++        let _ignored = fs::remove_dir_all(&state);
++        let summary = outcome?;
++        return Ok(match restored {
++            Ok(()) => format!("{summary}; typeface {typeface}; standalone session ended"),
++            Err(error) => format!(
++                "{summary}; typeface {typeface}; standalone session ended, but the screen could not be restored ({error})"
++            ),
++        });
++    };
+     let rebooting = reboot_reason.is_some();
+     let mut announced = false;
+     if rebooting {
+@@ -4041,6 +4075,8 @@ impl AppLaunch {
+             #[cfg(unix)]
+             fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666))
+                 .map_err(|error| format!("make sandbox socket connectable: {error}"))?;
++            kobo_abi::sandbox::provide_random_devices(&root)
++                .map_err(|error| format!("give the application sandbox its devices: {error}"))?;
+             let sandbox = kobo_abi::sandbox::Sandbox::new(&root, identity_slot)
+                 .map_err(|error| format!("prepare application sandbox: {error}"))?;
+             Ok(Self {
+diff --git a/crates/kobod/src/main.rs b/crates/kobod/src/main.rs
+index 64299ad..b489c40 100644
+--- a/crates/kobod/src/main.rs
++++ b/crates/kobod/src/main.rs
+@@ -713,6 +713,14 @@ fn restart_reader(state: &Path) -> Result<(), Box<dyn Error>> {
+         println!("the reader is already running; nothing to do");
+         return Ok(());
+     }
++    if kobo_hal::standalone() {
++        // No reader was saved and none is wanted: the light is the only thing
++        // a dead standalone session leaves changed.
++        kobo_hal::frontlight::Frontlight::recover(state)
++            .map_err(|error| format!("front light recovery failed: {error}"))?;
++        println!("{}", clear_session_files(state));
++        return Ok(());
++    }
+     let reader = Reader::load(state)?;
+     let mut light_recovery = if state.join("frontlight").exists() {
+         Err("front light recovery was not permitted by the hardware profile".to_owned())

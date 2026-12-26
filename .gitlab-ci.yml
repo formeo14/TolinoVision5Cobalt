@@ -1,0 +1,40 @@
+default:
+  image: ubuntu:24.04
+  tags:
+    - saas-linux-small-amd64
+
+variables:
+  DEBIAN_FRONTEND: noninteractive
+  CARGO_HOME: $CI_PROJECT_DIR/build/cargo
+
+build:
+  timeout: 2h
+  cache:
+    key:
+      files:
+        - versions.env
+    paths:
+      - build/*.tar.*
+      - build/musl
+      - build/cargo/registry
+      - build/cobalt/target
+  script:
+    - bash scripts/build-all.sh --install-deps
+  artifacts:
+    name: tolino-vision5-cobalt
+    paths:
+      - out/SHA256SUMS
+      - out/busybox
+      - out/cobalt-vision5-armv7.tar.gz
+      - out/epdc_test
+      - out/make-ram-image.py
+      - out/mkcpio.py
+      - out/mxcfb_shim.so
+      - out/vision5-ramtest-initramfs.cpio.gz
+    expire_in: 4 weeks
+
+checks:
+  timeout: 1h
+  allow_failure: true
+  script:
+    - bash scripts/build-all.sh --install-deps musl cobalt-tests

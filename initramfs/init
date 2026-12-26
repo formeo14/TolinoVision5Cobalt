@@ -1,0 +1,122 @@
+#!/bin/busybox sh
+# PID 1 of the Vision 5 RAM test. It mounts virtual filesystems only, makes
+# nodes for character devices only and never opens /dev/watchdog, whose timer
+# cannot be stopped again. The eMMC has no device node here at all.
+
+# proc first: the installer finds its own path through /proc/self/exe.
+/bin/busybox mount -t proc proc /proc
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/bin:/sbin HOME=/root TERM=vt100
+
+LOG=/tmp/ramtest.log
+COBALT=/mnt/onboard/.adds/cobalt/bin
+USB_ADDRESS=192.168.7.2
+MINUTES=60
+
+log() {
+	echo "ramtest: $*" | tee -a "$LOG" >/dev/console
+}
+
+make_nodes() {
+	for entry in /sys/dev/char/*; do
+		number=${entry##*/}
+		name=$(sed -n 's/^DEVNAME=//p' "$entry/uevent")
+		case $name in
+		'' | watchdog*) continue ;;
+		esac
+		[ -e "/dev/$name" ] && continue
+		mkdir -p "$(dirname "/dev/$name")"
+		mknod -m 600 "/dev/$name" c "${number%:*}" "${number#*:}"
+	done
+	chmod 666 /dev/null /dev/zero /dev/random /dev/urandom /dev/tty /dev/ptmx
+}
+
+usb() {
+	gadget=/sys/class/android_usb/android0
+	echo 0 >$gadget/enable
+	echo 1f85 >$gadget/idVendor
+	echo "$1" >$gadget/idProduct
+	echo "$2" >$gadget/functions
+	echo "$3" >$gadget/bDeviceClass
+	echo vision5-ramtest >$gadget/iSerial
+	echo 1 >$gadget/enable
+}
+
+rescue() {
+	if [ -x /sbin/adbd ]; then
+		# The stock IDs, so the installed driver matches. The storage half
+		# has no file behind it and shows the computer an empty drive.
+		usb 6052 mass_storage,adb 0
+		/sbin/adbd >>/tmp/adbd.log 2>&1 &
+		log "rescue shell: adb"
+		return
+	fi
+	echo 1 >/sys/class/android_usb/android0/f_rndis/wceis
+	usb 6054 rndis 224
+	for interface in rndis0 usb0; do
+		[ -e /sys/class/net/$interface ] || continue
+		ifconfig $interface $USB_ADDRESS netmask 255.255.255.0 up
+		{
+			echo "start 192.168.7.1"
+			echo "end 192.168.7.1"
+			echo "interface $interface"
+			echo "lease_file /tmp/leases"
+			echo "option subnet 255.255.255.0"
+		} >/tmp/udhcpd.conf
+		: >/tmp/leases
+		udhcpd /tmp/udhcpd.conf
+		telnetd -l /bin/sh -b $USB_ADDRESS
+		log "rescue shell: telnet $USB_ADDRESS over $interface"
+		return
+	done
+	log "rescue shell: FAILED, no USB network interface appeared"
+}
+
+mount -t sysfs sysfs /sys
+make_nodes
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777,size=128m tmpfs /tmp
+ifconfig lo 127.0.0.1 up
+echo on >/sys/power/state
+echo ramtest >/sys/power/wake_lock
+
+log "kernel $(uname -r)"
+rescue
+
+# Back to the stock system on its own, even with no way in and no picture.
+(
+	sleep $((MINUTES * 60))
+	[ -e /tmp/stay ] && exit
+	log "$MINUTES minutes are up, restarting"
+	sync
+	reboot -f
+) &
+log "restarting in $MINUTES minutes unless /tmp/stay exists"
+
+epdc_test --info >/tmp/info.txt 2>&1
+log "epdc_test --info: exit $?, see /tmp/info.txt"
+timeout 60 epdc_test --display >/tmp/display.txt 2>&1
+shown=$?
+log "epdc_test --display: exit $shown, see /tmp/display.txt"
+
+if [ $shown -eq 0 ]; then
+	sleep 10
+	export COBALT_STANDALONE=1 COBALT_DEVICE=vision5
+	export KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION
+	run=1
+	while [ $run -le 5 ]; do
+		log "cobalt: start $run of 5"
+		$COBALT/kobod --present $COBALT/kobo-launcher >>/tmp/cobalt.log 2>&1
+		log "cobalt: exit $?, see /tmp/cobalt.log"
+		run=$((run + 1))
+		sleep 3
+	done
+else
+	log "cobalt: not started, the display test failed"
+fi
+
+while :; do
+	wait
+	sleep 60
+done

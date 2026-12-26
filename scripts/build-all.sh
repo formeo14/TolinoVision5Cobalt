@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Builds every artifact for the Tolino Vision 5 on an x86_64 Ubuntu machine.
+#
+#   scripts/build-all.sh [--install-deps] [STEP...]
+#
+# Steps, in order: musl tests epdc shim busybox cobalt initramfs sums
+# WORK_DIR and OUT_DIR default to build/ and out/ in this repository.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+WORK=${WORK_DIR:-$ROOT/build}
+OUT=${OUT_DIR:-$ROOT/out}
+# shellcheck source=../versions.env
+source "$ROOT/versions.env"
+
+CROSS=arm-linux-gnueabihf-
+MUSL=$WORK/musl
+CC=$MUSL/bin/musl-gcc
+COBALT=$WORK/cobalt
+JOBS=$(nproc)
+
+# What the RAM image carries. The whole set is in the cobalt archive; the
+# image stays small because the bootloader's download limit is not known.
+read -ra image_apps <<<"${INITRAMFS_APPS:-launcher settings terminal todo tictactoe}"
+apps=(launcher audiobook terminal todo brief chat gutenbird gallery tictactoe
+	magnet hn rss settings books sidekick store)
+
+say() { printf '\n== %s\n' "$*"; }
+die() {
+	echo "error: $*" >&2
+	exit 1
+}
+
+install_deps() {
+	local sudo=
+	[ "$(id -u)" -eq 0 ] || sudo=sudo
+	$sudo apt-get -o Acquire::Retries=3 update
+	$sudo apt-get -o Acquire::Retries=3 install --yes --no-install-recommends \
+		binutils-arm-linux-gnueabihf build-essential bzip2 ca-certificates curl \
+		gcc-arm-linux-gnueabihf git libc6-dev-armhf-cross \
+		linux-libc-dev-armhf-cross python3 qemu-user
+}
+
+download() { # file sha256 url...
+	local file=$1 sum=$2 url
+	shift 2
+	if [ ! -f "$file" ]; then
+		for url in "$@"; do
+			curl -fsSL --retry 3 --connect-timeout 20 -o "$file.part" "$url" && break
+			rm -f "$file.part"
+		done
+		[ -f "$file.part" ] || die "could not download $(basename "$file")"
+		mv "$file.part" "$file"
+	fi
+	echo "$sum  $file" | sha256sum --check --quiet || die "$(basename "$file") has the wrong checksum"
+}
+
+# Ubuntu's armhf glibc refuses to start on Linux 3.0 and brings time64 symbols
+# with it, so everything but the shim is built against musl.
+step_musl() {
+	say "musl $MUSL_VERSION for ARMv7"
+	[ -x "$CC" ] && return
+	local source=$WORK/musl-$MUSL_VERSION name
+	download "$source.tar.gz" "$MUSL_SHA256" "${MUSL_URLS[@]}"
+	rm -rf "$source"
+	tar -xf "$source.tar.gz" -C "$WORK"
+	(
+		cd "$source"
+		CROSS_COMPILE=$CROSS CC=${CROSS}gcc ./configure --target=arm-linux-gnueabihf \
+			--prefix="$MUSL" --syslibdir="$MUSL/lib" --disable-shared --enable-wrapper=gcc
+		make -j"$JOBS"
+		make install
+	)
+	for name in linux asm asm-generic mtd; do
+		ln -sfn "/usr/arm-linux-gnueabihf/include/$name" "$MUSL/include/$name"
+	done
+}
+
+step_tests() {
+	say "host tests"
+	gcc -Wall -Wextra -Werror -o "$WORK/test_shim" "$ROOT/tests/test_shim.c"
+	"$WORK/test_shim"
+	python3 "$ROOT/tests/test_image.py"
+}
+
+require_static() {
+	if readelf --program-headers "$1" | grep INTERP >/dev/null; then
+		die "$1 is not static"
+	fi
+	readelf --file-header "$1" | grep 'Machine:.*ARM' >/dev/null || die "$1 is not for ARM"
+}
+
+step_epdc() {
+	say "epdc_test"
+	"$CC" -std=gnu11 -Os -Wall -Wextra -static -fno-pie -no-pie -s \
+		-o "$OUT/epdc_test" "$ROOT/src/epdc_test.c"
+	require_static "$OUT/epdc_test"
+	qemu-arm -r 3.0.35 "$OUT/epdc_test" --selftest
+}
+
+step_shim() {
+	say "mxcfb_shim.so"
+	local shim=$OUT/mxcfb_shim.so undefined
+	"${CROSS}gcc" -std=gnu11 -Os -Wall -Wextra -marm -march=armv7-a -mfpu=vfpv3-d16 \
+		-mfloat-abi=hard -ffreestanding -fPIC -fvisibility=hidden -U_FORTIFY_SOURCE \
+		-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
+		-shared -nostdlib -Wl,-soname,mxcfb_shim.so -Wl,--hash-style=both -s \
+		-o "$shim" "$ROOT/src/mxcfb_shim.c"
+	readelf --file-header "$shim" | grep 'hard-float ABI' >/dev/null || die "the shim is not armhf"
+	readelf --wide --dyn-syms "$shim" | grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ ioctl$' >/dev/null ||
+		die "the shim does not export ioctl"
+	if readelf --dynamic "$shim" | grep NEEDED >/dev/null; then
+		die "the shim depends on a library"
+	fi
+	undefined=$("${CROSS}nm" --dynamic --undefined-only "$shim" | awk '{print $NF}')
+	[ -z "$(grep -Evx '__errno_location|memcpy' <<<"$undefined")" ] ||
+		die "the shim needs unexpected symbols: $undefined"
+}
+
+step_busybox() {
+	say "BusyBox $BUSYBOX_VERSION"
+	local source=$WORK/busybox-$BUSYBOX_VERSION applets applet
+	local make=(make -C "$source" ARCH=arm CROSS_COMPILE="$CROSS" CC="$CC")
+	download "$source.tar.bz2" "$BUSYBOX_SHA256" "${BUSYBOX_URLS[@]}"
+	rm -rf "$source"
+	tar -xf "$source.tar.bz2" -C "$WORK"
+	"${make[@]}" KCONFIG_ALLCONFIG="$ROOT/initramfs/busybox.config" allnoconfig >/dev/null
+	"${make[@]}" -j"$JOBS" busybox
+	require_static "$source/busybox"
+	applets=$(qemu-arm -r 3.0.35 "$source/busybox" --list)
+	for applet in sh mount mknod mkdir dirname sed tee ifconfig udhcpd telnetd timeout \
+		sleep chmod sync reboot poweroff nohup cat uname; do
+		grep -qx "$applet" <<<"$applets" || die "BusyBox was built without $applet"
+	done
+	cp "$source/busybox" "$OUT/busybox"
+}
+
+fetch_cobalt() {
+	if [ ! -d "$COBALT/.git" ]; then
+		git init --quiet "$COBALT"
+		git -C "$COBALT" remote add origin "$COBALT_REPOSITORY"
+	fi
+	git -C "$COBALT" cat-file -e "$COBALT_COMMIT^{commit}" 2>/dev/null ||
+		git -C "$COBALT" fetch --quiet --depth 1 origin "$COBALT_COMMIT"
+	git -C "$COBALT" checkout --quiet --force --detach "$COBALT_COMMIT"
+	git -C "$COBALT" clean --quiet -d --force --exclude=target
+	git -C "$COBALT" apply --check "$ROOT/patches/cobalt-vision5.patch"
+	git -C "$COBALT" apply "$ROOT/patches/cobalt-vision5.patch"
+}
+
+rust_environment() {
+	export PATH=${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
+	command -v rustup >/dev/null ||
+		curl -fsSL --retry 3 https://sh.rustup.rs |
+		sh -s -- -y --profile minimal --default-toolchain none
+	rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+		--component clippy,rustfmt --target "$RUST_TARGET"
+	export RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN
+	export CC_armv7_unknown_linux_musleabihf=$CC
+	export AR_armv7_unknown_linux_musleabihf=${CROSS}ar
+	export CFLAGS_armv7_unknown_linux_musleabihf="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
+}
+
+step_cobalt() {
+	say "Cobalt ${COBALT_COMMIT:0:7} with the Vision 5 patch"
+	local app packages=() binaries=$COBALT/target/$RUST_TARGET/release status=0
+	fetch_cobalt
+	rust_environment
+	for app in "${apps[@]}"; do packages+=(--package "kobo-$app"); done
+	(
+		cd "$COBALT"
+		cargo build --release --locked --target "$RUST_TARGET" --package kobod --features device-write
+		cargo build --release --locked --target "$RUST_TARGET" "${packages[@]}"
+	)
+	mkdir -p "$OUT/cobalt/bin"
+	for app in kobod "${apps[@]/#/kobo-}"; do
+		require_static "$binaries/$app"
+		install -m 0755 "$binaries/$app" "$OUT/cobalt/bin/$app"
+	done
+	# A usage error is a pass, only a binary that cannot run at all is not.
+	qemu-arm -r 3.0.35 "$OUT/cobalt/bin/kobod" --help >/dev/null 2>&1 || status=$?
+	[ "$status" -lt 126 ] || die "kobod does not run under qemu-arm (exit $status)"
+	cp "$COBALT/LICENSE" "$COBALT/THIRD-PARTY.md" "$OUT/cobalt/"
+	tar -C "$OUT" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - cobalt |
+		gzip -9n >"$OUT/cobalt-vision5-armv7.tar.gz"
+}
+
+# The patched crates' own tests, on the build machine.
+step_cobalt-tests() {
+	say "Cobalt host tests"
+	fetch_cobalt
+	rust_environment
+	(
+		cd "$COBALT"
+		cargo test --locked --package kobo-profile --package kobo-abi --package kobo-hal --all-features
+	)
+}
+
+step_initramfs() {
+	say "RAM test initramfs"
+	local list=$WORK/initramfs.list home=/mnt/onboard/.adds/cobalt app
+	{
+		for app in /bin /sbin /dev /proc /sys /tmp /root /etc /system \
+			/mnt /mnt/onboard /mnt/onboard/.adds $home $home/bin; do
+			echo "dir $app 0755"
+		done
+		echo "nod /dev/console 0600 5 1"
+		echo "nod /dev/null 0666 1 3"
+		echo "file /init 0755 $ROOT/initramfs/init"
+		echo "file /sbin/poweroff 0755 $ROOT/initramfs/power"
+		echo "file /sbin/reboot 0755 $ROOT/initramfs/power"
+		echo "file /etc/passwd 0644 $ROOT/initramfs/passwd"
+		echo "file /bin/busybox 0755 $OUT/busybox"
+		echo "file /bin/epdc_test 0755 $OUT/epdc_test"
+		echo "slink /bin/sh busybox"
+		echo "slink /system/bin /bin"
+		for app in kobod "${image_apps[@]/#/kobo-}"; do
+			echo "file $home/bin/$app 0755 $OUT/cobalt/bin/$app"
+		done
+	} >"$list"
+	python3 "$ROOT/scripts/mkcpio.py" "$list" "$OUT/vision5-ramtest-initramfs.cpio.gz"
+	cp "$ROOT/scripts/make-ram-image.py" "$ROOT/scripts/mkcpio.py" "$OUT/"
+	ls -l "$OUT/vision5-ramtest-initramfs.cpio.gz"
+}
+
+step_sums() {
+	say "checksums"
+	(
+		cd "$OUT"
+		sha256sum epdc_test mxcfb_shim.so busybox cobalt-vision5-armv7.tar.gz \
+			vision5-ramtest-initramfs.cpio.gz | tee SHA256SUMS
+	)
+}
+
+if [ "${1:-}" = --install-deps ]; then
+	install_deps
+	shift
+fi
+[ $# -gt 0 ] || set -- musl tests epdc shim busybox cobalt initramfs sums
+mkdir -p "$WORK" "$OUT"
+for step in "$@"; do
+	declare -F "step_$step" >/dev/null || die "unknown step $step"
+	"step_$step"
+done

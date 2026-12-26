@@ -22,8 +22,15 @@ writers() {
 		[ "$pid" -ne 1 ] && [ "$pid" -ne $$ ] && [ -e "$process/exe" ] || continue
 		case $(cat "$process/comm" 2>/dev/null) in
 		kobod | kobo-* | wpa_supplicant | wpa_cli | wifi-event | udhcpc) ;;
-		*) ls -l "$process/cwd" "$process/exe" "$process/fd" 2>/dev/null |
-			grep -q " $ONBOARD" || continue ;;
+		*)
+			found=0
+			for link in "$process/cwd" "$process/exe" "$process"/fd/*; do
+				case $(readlink "$link" 2>/dev/null) in
+				"$ONBOARD" | "$ONBOARD"/*) found=1; break ;;
+				esac
+			done
+			[ "$found" -eq 1 ] || continue
+			;;
 		esac
 		echo "$pid"
 	done
@@ -35,8 +42,9 @@ stop_writers() {
 		while [ $tries -lt 5 ]; do
 			running=$(writers)
 			[ -n "$running" ] || return 0
-			# shellcheck disable=SC2086
-			kill -$signal $running 2>/dev/null
+			for pid in $running; do
+				kill "-$signal" "$pid" 2>/dev/null
+			done
 			sleep 1
 			tries=$((tries + 1))
 		done
@@ -54,7 +62,10 @@ stop_writers
 sync
 if grep -q '^/dev/mmcblk0p4 ' /proc/mounts; then
 	# The programs are mounted on top of the partition and go first.
-	umount $ONBOARD/.adds/cobalt/bin 2>>/tmp/ramtest.log
+	if grep -Fq " $ONBOARD/.adds/cobalt/bin " /proc/mounts; then
+		umount $ONBOARD/.adds/cobalt/bin 2>>/tmp/ramtest.log ||
+			log "the program directory is busy"
+	fi
 	umount $ONBOARD 2>>/tmp/ramtest.log ||
 		mount -t vfat -o remount,ro /dev/mmcblk0p4 $ONBOARD 2>>/tmp/ramtest.log
 	if writable; then

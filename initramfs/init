@@ -7,6 +7,8 @@
 
 # proc first: the installer finds its own path through /proc/self/exe.
 /bin/busybox mount -t proc proc /proc
+# Keep driver debug messages off the console. They are still in dmesg.
+echo 4 >/proc/sys/kernel/printk 2>/dev/null || true
 /bin/busybox --install -s /bin 2>/dev/null
 export PATH=/sbin:/bin HOME=/root TERM=vt100
 
@@ -128,9 +130,12 @@ storage() {
 		log "storage: not mounted, mmcblk0p4 is not the known one: $found"
 		return 1
 	fi
-	mkdir -p /cobalt
-	if ! mount -o bind $COBALT /cobalt; then
-		log "storage: not mounted, the bind mount failed"
+	# Linux 3.0.35 cannot bind from rootfs. Keep the originals available
+	# for a RAM-only boot if copying or mounting the book partition fails.
+	if ! grep -Fq ' /tmp tmpfs ' /proc/mounts ||
+		! mkdir /tmp/cobalt-bin ||
+		! cp -a "$COBALT/." /tmp/cobalt-bin; then
+		log "storage: not mounted, could not copy Cobalt to tmpfs"
 		return 1
 	fi
 	[ ! -e /tmp/stopping ] || return 1
@@ -139,9 +144,14 @@ storage() {
 		log "storage: mmcblk0p4 could not be mounted"
 		return 1
 	fi
-	if ! mkdir -p $COBALT || ! mount -o bind /cobalt $COBALT; then
+	if ! mkdir -p "$COBALT" ||
+		! mount --bind /tmp/cobalt-bin "$COBALT" ||
+		! grep -Fq " $COBALT tmpfs " /proc/mounts; then
+		log "storage: could not bind the programs from tmpfs"
+		if grep -Fq " $COBALT " /proc/mounts; then
+			umount "$COBALT"
+		fi
 		umount /mnt/onboard
-		log "storage: no place for Cobalt on mmcblk0p4"
 		return 1
 	fi
 	log "storage: mmcblk0p4 is /mnt/onboard"
@@ -151,7 +161,7 @@ storage() {
 # so that $COBALT would be whatever somebody put on the partition.
 programs_from_image() {
 	grep -q '^/dev/mmcblk0p4 /mnt/onboard ' /proc/mounts || return 0
-	grep -q " $COBALT " /proc/mounts
+	grep -Fq " $COBALT tmpfs " /proc/mounts
 }
 
 retry() {
@@ -182,6 +192,13 @@ wifi() {
 		sleep 1
 		tries=$((tries + 1))
 	done
+	# This driver can ignore if2name. Cobalt ignores Wi-Fi Direct interfaces
+	# named p2p*, but two wlan interfaces would make the radio ambiguous.
+	ip link set wlan1 name p2p0 2>/dev/null || true
+	wifi_connect &
+}
+
+wifi_connect() {
 	if ! retry ifconfig wlan0 up; then
 		log "wifi: wlan0 could not be switched on, see /tmp/wifi.log"
 		return 1
@@ -220,12 +237,20 @@ ifconfig lo 127.0.0.1 up
 echo on >/sys/power/state
 echo ramtest >/sys/power/wake_lock
 
+# Use the shortest nonzero brightness ramp in each direction. Leave the
+# on/off ramps and any existing driver settings alone.
+for ramp in /sys/class/backlight/lm3630a_led/ramp_up /sys/class/backlight/lm3630a_led/ramp_down; do
+	if [ -w "$ramp" ] && [ "$(cat "$ramp" 2>/dev/null)" = 0 ]; then
+		echo 1 >"$ramp" 2>/dev/null || true
+	fi
+done
+
 log "kernel $(uname -r)"
 log "restarting in $MINUTES minutes unless /tmp/stay exists"
 rescue
 storage
 if programs_from_image; then
-	wifi &
+	wifi
 else
 	log "storage: mmcblk0p4 is mounted without the programs of this image"
 fi

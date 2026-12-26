@@ -1470,7 +1470,7 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..42a801f 100644
+index 41744b0..30ec1f6 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
 @@ -1659,8 +1659,16 @@ pub fn present(
@@ -1575,7 +1575,20 @@ index 41744b0..42a801f 100644
              let sandbox = kobo_abi::sandbox::Sandbox::new(&root, identity_slot)
                  .map_err(|error| format!("prepare application sandbox: {error}"))?;
              Ok(Self {
-@@ -11878,13 +11914,28 @@ impl Painter {
+@@ -10204,6 +10240,12 @@ fn start_application(
+         identity_slot,
+     } = launch;
+     let mut command = application_command(&program, &child_socket, reader_offset_minutes());
++    // Books cannot inspect its sibling applications from inside the sandbox.
++    if expected_name == "books"
++        && crate::app_store::resolve_listed(Path::new(COBALT_ROOT), "audiobook").is_err()
++    {
++        command.env("COBALT_NO_AUDIOBOOK", "1");
++    }
+     // Settings shows the reader's Wi-Fi address, which an owner needs for
+     // `--device` and for their router's client list. Applications cannot open
+     // sockets, so the runtime looks it up for Settings and for nothing else:
+@@ -11878,13 +11920,28 @@ impl Painter {
              let y = usize::try_from(update.region.y).map_err(|_| out_of_surface())?;
              let width = usize::try_from(update.region.width).map_err(|_| out_of_surface())?;
              let height = usize::try_from(update.region.height).map_err(|_| out_of_surface())?;
@@ -1630,3 +1643,107 @@ index 64299ad..b489c40 100644
      let reader = Reader::load(state)?;
      let mut light_recovery = if state.join("frontlight").exists() {
          Err("front light recovery was not permitted by the hardware profile".to_owned())
+diff --git a/crates/kobod/src/app_store.rs b/crates/kobod/src/app_store.rs
+index 5c4dd1f..24e4572 100644
+--- a/crates/kobod/src/app_store.rs
++++ b/crates/kobod/src/app_store.rs
+@@ -127,6 +127,15 @@ const MANAGED_BUILTINS: &[BuiltinApp] = &[
+         glyph: Glyph::Magnet,
+         capabilities: &["cover-sensor"],
+     },
++    BuiltinApp {
++        id: "panels",
++        title: "Panels",
++        label: "Panels",
++        summary: "Read comics added from your computer or Komga library.",
++        version: "0.1.14",
++        glyph: Glyph::ComicPanels,
++        capabilities: &["network"],
++    },
+     BuiltinApp {
+         id: "rss",
+         title: "Feeds",
+diff --git a/examples/books/src/main.rs b/examples/books/src/main.rs
+--- a/examples/books/src/main.rs
++++ b/examples/books/src/main.rs
+@@ -519,6 +519,7 @@ struct Books {
+     /// Whether the last attempt to list the library failed, which is not the
+     /// same thing as a library with nothing in it.
+     library_failed: bool,
++    has_audiobook: bool,
+     /// Whether the runtime stopped listing before it ran out of books.
+     truncated: bool,
+     /// What reading each book once told the shelf, by library identifier.
+@@ -632,6 +633,7 @@ impl Books {
+             reading_id: None,
+             opened: None,
+             library_failed: false,
++            has_audiobook: std::env::var_os("COBALT_NO_AUDIOBOOK").is_none(),
+             truncated: false,
+             described: BTreeMap::new(),
+             record: Record::Unread,
+@@ -976,16 +978,17 @@ impl Books {
+             && self.articles.computer.is_none()
+             && self.printed.count() == 0
+         {
+-            return Some(
+-                screen
+-                    .splash(
+-                        Some(Glyph::Book),
+-                        "No books yet",
+-                        "Plug the reader into a computer and copy EPUB, Markdown, HTML or text files onto it. They appear here the next time you open Books.",
+-                    )
+-                    .button("shelf-audio", "Audio")
+-                    .build(),
++            let screen = screen.splash(
++                Some(Glyph::Book),
++                "No books yet",
++                "Plug the reader into a computer and copy EPUB, Markdown, HTML or text files onto it. They appear here the next time you open Books.",
+             );
++            let screen = if self.has_audiobook {
++                screen.button("shelf-audio", "Audio")
++            } else {
++                screen
++            };
++            return Some(screen.build());
+         }
+         None
+     }
+@@ -1248,7 +1251,7 @@ impl Books {
+                     Some(SORT),
+                     format!("Sort: {}", self.order(pile).label()),
+                 ),
+-                if pile == Shelf::Library && self.library.query.is_empty() {
++                if pile == Shelf::Library && self.library.query.is_empty() && self.has_audiobook {
+                     (SlotWidth::Natural, Some("shelf-audio"), "Audio".to_owned())
+                 } else {
+                     (SlotWidth::Natural, None, total)
+@@ -3628,7 +3631,7 @@ impl KoboApp for Books {
+     }
+
+     fn on_action(&mut self, context: &mut Context, action: ActionId) {
+-        if action == action_id("shelf-audio") {
++        if self.has_audiobook && action == action_id("shelf-audio") {
+             context.launch("audiobook");
+             return;
+         }
+diff --git a/crates/kobo-image/src/lib.rs b/crates/kobo-image/src/lib.rs
+index f29b4bc..4af865f 100644
+--- a/crates/kobo-image/src/lib.rs
++++ b/crates/kobo-image/src/lib.rs
+@@ -734,6 +734,15 @@ fn decode_grey(bytes: &[u8], contrast: bool) -> Result<Picture, ImageError> {
+         .map_err(|error| ImageError::Undecodable(error.to_string()))?;
+     image.apply_orientation(orientation);
+
++    // Opaque pages need neither the luma/alpha buffer nor a compositing pass.
++    if matches!(
++        &image,
++        DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb8(_)
++    ) {
++        let grey = image.into_luma8();
++        return Picture::from_grey(grey.width(), grey.height(), grey.into_raw());
++    }
++
+     // Transparency is composited onto the same white paper the renderer
+     // clears to. Discarding alpha first turns a transparent black logo into a
+     // black rectangle. Luminance uses perceptual channel weights rather than

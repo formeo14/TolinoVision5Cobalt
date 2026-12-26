@@ -124,7 +124,19 @@ step_busybox() {
 	download "$source.tar.bz2" "$BUSYBOX_SHA256" "${BUSYBOX_URLS[@]}"
 	rm -rf "$source"
 	tar -xf "$source.tar.bz2" -C "$WORK"
-	"${make[@]}" KCONFIG_ALLCONFIG="$ROOT/initramfs/busybox.config" allnoconfig >/dev/null
+	"${make[@]}" allnoconfig >/dev/null
+	while IFS= read -r line; do
+		case "$line" in
+		CONFIG_*=y)
+			sym=${line%%=*}
+			sed -i "s/^# ${sym} is not set$/${line}/" "$source/.config"
+			grep -qx "$line" "$source/.config" || echo "$line" >>"$source/.config"
+			;;
+		esac
+	done <"$ROOT/initramfs/busybox.config"
+	yes "" | "${make[@]}" oldconfig >/dev/null || true
+	grep -qx 'CONFIG_LFS=y' "$source/.config" || die "BusyBox CONFIG_LFS=y was not enabled"
+	grep -qx 'CONFIG_STATIC=y' "$source/.config" || die "BusyBox CONFIG_STATIC=y was not enabled"
 	"${make[@]}" -j"$JOBS" busybox
 	require_static "$source/busybox"
 	applets=$(qemu-arm -r 3.0.35 "$source/busybox" --list)

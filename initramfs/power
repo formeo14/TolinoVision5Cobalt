@@ -21,7 +21,7 @@ writers() {
 		pid=${process#/proc/}
 		[ "$pid" -ne 1 ] && [ "$pid" -ne $$ ] && [ -e "$process/exe" ] || continue
 		case $(cat "$process/comm" 2>/dev/null) in
-		kobod | kobo-* | wpa_supplicant | wpa_cli | wifi-event | udhcpc) ;;
+		kobod | kobo-* | mtp_daemon | wpa_supplicant | wpa_cli | wifi-event | udhcpc) ;;
 		*)
 			found=0
 			for link in "$process/cwd" "$process/exe" "$process"/fd/*; do

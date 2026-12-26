@@ -3,7 +3,7 @@
 #
 #   scripts/build-all.sh [--install-deps] [STEP...]
 #
-# Steps, in order: musl tests epdc shim busybox wifi cobalt initramfs sums
+# Steps, in order: musl tests epdc mtp shim busybox wifi cobalt initramfs sums
 # WORK_DIR and OUT_DIR default to build/ and out/ in this repository.
 set -euo pipefail
 
@@ -80,6 +80,8 @@ step_tests() {
 	say "host tests"
 	gcc -Wall -Wextra -Werror -o "$WORK/test_shim" "$ROOT/tests/test_shim.c"
 	"$WORK/test_shim"
+	gcc -std=c11 -Wall -Wextra -Werror -o "$WORK/test_mtp" "$ROOT/tests/test_mtp.c"
+	"$WORK/test_mtp"
 	python3 "$ROOT/tests/test_image.py"
 }
 
@@ -96,6 +98,14 @@ step_epdc() {
 		-o "$OUT/epdc_test" "$ROOT/src/epdc_test.c"
 	require_static "$OUT/epdc_test"
 	qemu-arm -r 3.0.35 "$OUT/epdc_test" --selftest
+}
+
+step_mtp() {
+	say "MTP responder"
+	"$CC" -std=c11 -Os -Wall -Wextra -static -fno-pie -no-pie -s \
+		-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard \
+		-o "$OUT/mtp_daemon" "$ROOT/src/mtp_daemon.c"
+	require_static "$OUT/mtp_daemon"
 }
 
 step_shim() {
@@ -249,7 +259,7 @@ step_initramfs() {
 	say "Boot and RAM test initramfs"
 	local list=$WORK/initramfs.list home=/mnt/onboard/.adds/cobalt app
 	local certificates=/etc/ssl/certs/ca-certificates.crt
-	local payload=(wpa_supplicant wpa_cli cobalt/bin/kobod)
+	local payload=(wpa_supplicant wpa_cli mtp_daemon cobalt/bin/kobod)
 	[ -s "$certificates" ] || die "$certificates is missing"
 	{
 		for app in /bin /sbin /dev /proc /sys /tmp /root /etc /etc/ssl /etc/ssl/certs \
@@ -274,6 +284,7 @@ step_initramfs() {
 	{
 		echo "file $certificates 0644 $certificates"
 		echo "file /bin/epdc_test 0755 $OUT/epdc_test"
+		echo "file /bin/mtp_daemon 0755 $OUT/mtp_daemon"
 		echo "file /bin/wpa_supplicant 0755 $OUT/wpa_supplicant"
 		echo "file /bin/wpa_cli 0755 $OUT/wpa_cli"
 		for app in kobod "${image_apps[@]/#/kobo-}"; do
@@ -284,7 +295,8 @@ step_initramfs() {
 	# List files explicitly so a previous build cannot leave extra applications.
 	for app in "${system_apps[@]}"; do payload+=("cobalt/bin/kobo-$app"); done
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
-		--transform='s|^wpa_|bin/wpa_|' -cf - -C "$OUT" "${payload[@]}" -C / "${certificates#/}" |
+		--transform='s|^wpa_|bin/wpa_|;s|^mtp_daemon$|bin/mtp_daemon|' \
+		-cf - -C "$OUT" "${payload[@]}" -C / "${certificates#/}" |
 		gzip -9n >"$OUT/vision5-system-payload.tar.gz"
 	# Check the actual target tar applet and its gzip support before publishing.
 	qemu-arm -r 3.0.35 "$OUT/busybox" tar -tzf "$OUT/vision5-system-payload.tar.gz"
@@ -306,7 +318,7 @@ if [ "${1:-}" = --install-deps ]; then
 	install_deps
 	shift
 fi
-[ $# -gt 0 ] || set -- musl tests epdc shim busybox wifi cobalt initramfs sums
+[ $# -gt 0 ] || set -- musl tests epdc mtp shim busybox wifi cobalt initramfs sums
 mkdir -p "$WORK" "$OUT"
 for step in "$@"; do
 	declare -F "step_$step" >/dev/null || die "unknown step $step"

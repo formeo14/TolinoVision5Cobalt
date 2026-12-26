@@ -15,9 +15,9 @@ marked.
 
 | Artifact | What it is |
 | --- | --- |
-| `vision5-ramtest-initramfs.cpio.gz` | BusyBox, `epdc_test`, Cobalt, Wi-Fi tools and a USB rescue shell |
+| `vision5-ramtest-initramfs.cpio.gz` | BusyBox, `epdc_test`, Cobalt, MTP, Wi-Fi tools and a USB rescue shell |
 | `vision5-boot-initramfs.cpio.gz` | BusyBox and startup files for permanent boot |
-| `vision5-system-payload.tar.gz` | Cobalt, the five default apps, Wi-Fi tools and CA certificates |
+| `vision5-system-payload.tar.gz` | Cobalt, the five default apps, MTP, Wi-Fi tools and CA certificates |
 | `cobalt-vision5-armv7.tar.gz` | `kobod`, the launcher and all built-in apps, static ARMv7 |
 | `epdc_test` | static display, touch and key test |
 | `mxcfb_shim.so` | `LD_PRELOAD` library that translates Nickel's display requests |
@@ -68,6 +68,13 @@ fastboot boot vision5-ramtest.img
 `--enable-storage` is off unless you pass it. The image then mounts the book
 partition `/dev/mmcblk0p4` at `/mnt/onboard`, read and write. That is the drive
 a computer shows over USB, so back up your books first.
+
+With `adbd` and the stock MTP driver, USB reconnects as `mtp,adb` once storage
+is ready. Windows Explorer can then browse **Tolino Vision 5** and copy, rename
+or delete files while Cobalt keeps the partition mounted. Only connect trusted
+computers. MTP hides `.adds`, but the root rescue shell can still access it.
+Reconnect to pick up changes made locally since the MTP session opened.
+USB transfers still need verification on the reader.
 
 - It is the only partition that gets a device node. The boot, recovery, system
   and data partitions stay out of reach of everything the image starts.

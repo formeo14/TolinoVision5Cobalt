@@ -57,6 +57,7 @@ make_nodes() {
 		fb0 | input/event[0-9]* | watchdog) ;;
 		# The kernel's end of adb. adbd is no use without it.
 		android_adb) [ -x /sbin/adbd ] || continue ;;
+		mtp_usb) ;;
 		*) continue ;;
 		esac
 		[ -e "/dev/$name" ] && continue
@@ -71,11 +72,34 @@ usb() {
 	echo 0 >$gadget/enable
 	echo 1f85 >$gadget/idVendor
 	echo "$1" >$gadget/idProduct
-	echo "$2" >$gadget/functions
+	echo "$2" >$gadget/functions || return 1
 	echo "$3" >$gadget/bDeviceClass
+	if [ "$2" = mtp,adb ]; then
+		printf '%s' Tolino >$gadget/iManufacturer
+		printf '%s' 'Vision 5 (Cobalt)' >$gadget/iProduct
+	fi
 	# The kernel would keep a newline as part of the serial number.
 	printf vision5-ramtest >$gadget/iSerial
 	echo 1 >$gadget/enable
+}
+
+start_mtp() {
+	# Keep the early rescue connection until the storage setup succeeds.
+	[ -x /sbin/adbd ] && [ -c /dev/android_adb ] && [ -c /dev/mtp_usb ] &&
+		[ -x /bin/mtp_daemon ] && [ ! -e /tmp/stopping ] || return 0
+	# Stock init.E70K00.usb.rc uses 6036 for MTP with ADB.
+	if ! usb 6036 mtp,adb 0; then
+		log "MTP unavailable, restoring USB rescue"
+		usb 6052 adb 0
+		return 0
+	fi
+	(
+		while [ ! -e /tmp/stopping ]; do
+			/bin/mtp_daemon /dev/mtp_usb /mnt/onboard >>/tmp/mtp.log 2>&1
+			sleep 2
+		done
+	) &
+	log "USB: MTP and adb"
 }
 
 rescue() {
@@ -130,7 +154,7 @@ unpack_system() {
 		return 1
 	fi
 	# Extract only the expected files, even if given a full Cobalt archive.
-	set -- bin/wpa_supplicant bin/wpa_cli cobalt/bin/kobod cobalt/bin/kobo-launcher \
+	set -- bin/wpa_supplicant bin/wpa_cli bin/mtp_daemon cobalt/bin/kobod cobalt/bin/kobo-launcher \
 		cobalt/bin/kobo-settings cobalt/bin/kobo-books cobalt/bin/kobo-panels cobalt/bin/kobo-store
 	if ! mkdir /tmp/sys || ! tar -xzf "$payload" -C /tmp/sys "$@" "${certs#/}"; then
 		log "system: could not unpack $payload into /tmp/sys"
@@ -149,9 +173,10 @@ unpack_system() {
 	fi
 	# Cobalt probes /bin/wpa_cli by absolute path.
 	if ! ln -s /tmp/sys/bin/wpa_cli /bin/wpa_cli ||
+		! ln -s /tmp/sys/bin/mtp_daemon /bin/mtp_daemon ||
 		! ln -s /tmp/sys/bin/wpa_supplicant /bin/wpa_supplicant ||
 		! ln -s "/tmp/sys$certs" "$certs"; then
-		log "system: could not link Wi-Fi tools or certificates"
+		log "system: could not link system tools or certificates"
 		return 1
 	fi
 }
@@ -208,6 +233,7 @@ storage() {
 		return 1
 	fi
 	log "storage: mmcblk0p4 is /mnt/onboard"
+	start_mtp
 }
 
 # False when the partition is mounted without the programs of this image on top,

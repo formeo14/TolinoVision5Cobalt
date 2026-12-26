@@ -1470,10 +1470,18 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..30ec1f6 100644
+index 41744b0..d886f00 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
-@@ -1659,8 +1659,16 @@ pub fn present(
+@@ -36,6 +36,7 @@
+
+ mod desk;
+ mod pairing;
++mod quick_light;
+ use crate::blackbox::{self, say, trace};
+ use kobo_frame_plan::{FramePlanner, FrameRegion, FrameTransition, PanelWaveform};
+ use kobo_hal::display::{DisplaySession, OWNER_UNLOCK_PHRASE};
+@@ -1659,8 +1660,16 @@ pub fn present(
      }
  
      // Everything that can fail happens before the reader is stopped.
@@ -1492,7 +1500,7 @@ index 41744b0..30ec1f6 100644
      // Taken now, while the menu that started this session is known to work,
      // so the end of the session can undo its own interruption of NickelMenu
      // and nothing else. See `kobo_hal::nickel_menu::Witness`.
-@@ -1675,9 +1683,11 @@ pub fn present(
+@@ -1675,9 +1684,11 @@ pub fn present(
      state_builder
          .create(&state)
          .map_err(|error| format!("create private reader session: {error}"))?;
@@ -1507,7 +1515,7 @@ index 41744b0..30ec1f6 100644
  
      // Recorded and guarded before the display is opened, because opening it
      // is the first step that can wedge the panel: from here on a crash or a
-@@ -1770,7 +1780,10 @@ pub fn present(
+@@ -1770,7 +1781,10 @@ pub fn present(
  
      // Without this the device reboots itself partway through the session, so a
      // refusal here is fatal and the reader is left running.
@@ -1519,7 +1527,7 @@ index 41744b0..30ec1f6 100644
          .map_err(|error| format!("suspend the freeze watchdog: {error}"))?;
  
      // The SoC's own counter gets the same treatment, and for the same span. It
-@@ -1788,12 +1801,14 @@ pub fn present(
+@@ -1788,12 +1802,14 @@ pub fn present(
          .map_err(|error| format!("slacken the hardware watchdog: {error}"))?;
  
      // The point of no return.
@@ -1540,7 +1548,7 @@ index 41744b0..30ec1f6 100644
      // The firmware goes on reporting hardware events to the reader that was
      // just stopped. Read and dropped from here until it is started again.
      let status_drain = kobo_hal::reader::StatusDrain::start();
-@@ -2133,6 +2148,25 @@ pub fn present(
+@@ -2133,6 +2149,25 @@ pub fn present(
              }
          };
      }
@@ -1566,7 +1574,7 @@ index 41744b0..30ec1f6 100644
      let rebooting = reboot_reason.is_some();
      let mut announced = false;
      if rebooting {
-@@ -4041,6 +4075,8 @@ impl AppLaunch {
+@@ -4041,6 +4076,8 @@ impl AppLaunch {
              #[cfg(unix)]
              fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666))
                  .map_err(|error| format!("make sandbox socket connectable: {error}"))?;
@@ -1575,20 +1583,206 @@ index 41744b0..30ec1f6 100644
              let sandbox = kobo_abi::sandbox::Sandbox::new(&root, identity_slot)
                  .map_err(|error| format!("prepare application sandbox: {error}"))?;
              Ok(Self {
-@@ -10204,6 +10240,12 @@ fn start_application(
+@@ -4383,6 +4420,7 @@ fn host_applications(
+     keep_the_cable_link();
+     watch_for_developer(&sender);
+
++    let standalone = kobo_hal::standalone();
+     let kernel = kobo_hal::sleep::KernelSleep::open();
+     let proven = matches!(
+         kernel.as_ref().map(kobo_hal::sleep::KernelSleep::family),
+@@ -4431,6 +4469,7 @@ fn host_applications(
+         // drawn against. Both, because the mark is undone by drawing it again
+         // and that is only exact if nothing about it is recomputed.
+         let mut scroll_drag = None;
++        let mut light_gesture = quick_light::Gesture::default();
+         let mut pressed: Option<(kobo_ui::Rect, kobo_ui::DisplayMetrics, FeedbackKind)> = None;
+         // A released control is restored with the application's answer when
+         // that answer arrives promptly. If it does not, this deadline makes
+@@ -4496,7 +4535,9 @@ fn host_applications(
+                 "the sleep default was not noted for Settings: {error}"
+             ));
+         }
+-        let kernel_sleep = if kobod::power::sleep_in_place_chosen(Path::new(COBALT_ROOT), proven) {
++        let kernel_sleep = if standalone {
++            None
++        } else if kobod::power::sleep_in_place_chosen(Path::new(COBALT_ROOT), proven) {
+             say(
+                 match kernel.as_ref().map(kobo_hal::sleep::KernelSleep::family) {
+                     Some(kobo_hal::sleep::Family::MediaTek) => "sleeping in place is on",
+@@ -5228,6 +5269,20 @@ fn host_applications(
+                         .unwrap_or(BEAT_INTERVAL),
+                 );
+             let received = events.recv_timeout(wait);
++            if matches!(
++                &received,
++                Ok(Event::Key(_) | Event::Gpio(GpioEvent::Button { pressed: true, .. }))
++            ) && panel.quick.take().is_some()
++            {
++                light_gesture = quick_light::Gesture::default();
++                swallow_gesture |= finger_down;
++                panel.paint(display, whole_screen, &surface)?;
++                if let Some(index) = index_of(&apps, front) {
++                    if apps[index].name == "settings" {
++                        apps[index].send(Message::Lifecycle(Lifecycle::Foreground))?;
++                    }
++                }
++            }
+             quiet = matches!(received, Err(RecvTimeoutError::Timeout));
+             match received {
+                 Ok(Event::Stopping(number)) => {
+@@ -5861,6 +5916,29 @@ fn host_applications(
+                     };
+                     let orientation = apps[index].orientation;
+                     let landscape_turn = apps[index].landscape_turn;
++                    // Before press feedback, word selection and page turns. Full-screen
++                    // readers hide the band, but keep the same logical corner.
++                    if let Some(light) = frontlight.filter(|_| standalone) {
++                        if let Some(hit) =
++                            light_gesture.touch(event, &apps[index], panel.quick.as_ref())
++                        {
++                            if quick_light::Bar::update(
++                                &mut panel.quick,
++                                hit,
++                                &apps[index],
++                                light,
++                                display.profile().warmth,
++                                &mut services,
++                                appearance_of(display),
++                            ) {
++                                panel.paint(display, whole_screen, &surface)?;
++                                if panel.quick.is_none() && apps[index].name == "settings" {
++                                    apps[index].send(Message::Lifecycle(Lifecycle::Foreground))?;
++                                }
++                            }
++                            continue;
++                        }
++                    }
+                     // A held word being drawn out owns the finger from the
+                     // moment it was washed until it lifts: nothing it passes
+                     // over is pressed, and the lift is no tap.
+@@ -6474,6 +6552,11 @@ fn host_applications(
+                             apps[index].landscape_turn = turn;
+                         }
+                         Message::SetOrientation(orientation) => {
++                            if id == front && apps[index].orientation != orientation {
++                                panel.quick = None;
++                                light_gesture = quick_light::Gesture::default();
++                                swallow_gesture |= finger_down;
++                            }
+                             apps[index].orientation = orientation;
+                             redraw_field(&mut apps[index]);
+                             apps[index].redrawn |= id != front;
+@@ -7659,10 +7742,10 @@ fn host_applications(
+                     ceiling = last_activity + limits.ceiling;
+                     continue;
+                 }
+-                if let Some(effect) = power.poll(navigation_millis, conditions, stays) {
+-                    if let (kobod::power::Effect::Enter { generation }, Some(kernel)) =
+-                        (effect, kernel_sleep.as_ref())
+-                    {
++                // With no stock reader to take over, even a machine without
++                // kernel suspend must keep its session and rest in place.
++                if let Some(effect) = power.poll(navigation_millis, conditions, standalone || stays) {
++                    if let kobod::power::Effect::Enter { generation } = effect {
+                         if !power.entered(generation) {
+                             continue;
+                         }
+@@ -7690,7 +7773,10 @@ fn host_applications(
+                         let mut failures = 0;
+                         let mut picture_up = false;
+                         let mut clock = std::mem::take(&mut wallpaper);
+-                        let mut rest = if apps.iter().any(|app| app.shells.is_open()) {
++                        // Keep the RAM test's wake lock. This kernel has no
++                        // verified suspend/resume path. Rest until Power,
++                        // consuming both edges and ignoring taps/page keys.
++                        let mut rest = if standalone || apps.iter().any(|app| app.shells.is_open()) {
+                             Some(None)
+                         } else if free_to_sleep() {
+                             None
+@@ -7719,6 +7805,9 @@ fn host_applications(
+                                 }
+                                 picture_up = true;
+                             }
++                            let Some(kernel) = kernel_sleep.as_ref() else {
++                                break Slept::Wanted;
++                            };
+                             let slept = sleep_here(
+                                 kernel,
+                                 display,
+@@ -9343,6 +9432,7 @@ fn switch_to(
+     // done its work or been overtaken. If it was drawn, it is what the
+     // surface holds, and the picture of the application under it was taken
+     // when it was drawn over.
++    panel.quick = None;
+     let covered = status.switcher.take().is_some_and(|open| open.drawn());
+     if let Some(previous) = index_of(apps, front) {
+         if !covered {
+@@ -10204,6 +10294,18 @@ fn start_application(
          identity_slot,
      } = launch;
      let mut command = application_command(&program, &child_socket, reader_offset_minutes());
++    // application_command clears the environment. Only the built-in UI
++    // needs to know there is no stock reader or audio hardware.
++    if kobo_hal::standalone() && (expected_name == "launcher" || expected_name == "settings") {
++        command.env("COBALT_STANDALONE", "1");
++    }
 +    // Books cannot inspect its sibling applications from inside the sandbox.
 +    if expected_name == "books"
-+        && crate::app_store::resolve_listed(Path::new(COBALT_ROOT), "audiobook").is_err()
++        && (kobo_hal::standalone()
++            || crate::app_store::resolve_listed(Path::new(COBALT_ROOT), "audiobook").is_err())
 +    {
 +        command.env("COBALT_NO_AUDIOBOOK", "1");
 +    }
      // Settings shows the reader's Wi-Fi address, which an owner needs for
      // `--device` and for their router's client list. Applications cannot open
      // sockets, so the runtime looks it up for Settings and for nothing else:
-@@ -11878,13 +11920,28 @@ impl Painter {
+@@ -11749,6 +11851,7 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
+ /// important the caller believes the frame to be.
+ struct Painter {
+     frames: FramePlanner,
++    quick: Option<quick_light::Bar>,
+     /// Whether the next paint cleans what it repaints. See
+     /// [`FramePlanner::plan_clean`].
+     clean_next: bool,
+@@ -11759,6 +11862,7 @@ impl Painter {
+         Self {
+             frames: FramePlanner::new(width, height),
+             clean_next: false,
++            quick: None,
+         }
+     }
+
+@@ -11769,6 +11873,7 @@ impl Painter {
+     /// longer there, the next paint would only redraw what changed and leave
+     /// the rest of the picture showing through.
+     fn forget(&mut self) {
++        self.quick = None;
+         self.frames.invalidate();
+     }
+
+@@ -11788,6 +11893,10 @@ impl Painter {
+         whole_screen: Rect,
+         surface: &Surface,
+     ) -> Result<(), String> {
++        // Composite only while open. The usual planner sends DU or GL16
++        // for the changed pixels and keeps the latest app surface intact.
++        let composed = self.quick.as_ref().map(|bar| bar.over(surface));
++        let surface = composed.as_ref().unwrap_or(surface);
+         let planned = if std::mem::take(&mut self.clean_next) {
+             self.frames.plan_clean(surface)
+         } else {
+@@ -11808,6 +11917,9 @@ impl Painter {
+         surface: &Surface,
+         damage: kobo_ui::Rect,
+     ) -> Result<(), String> {
++        if self.quick.is_some() {
++            return self.paint(display, whole_screen, surface);
++        }
+         let Some(transition) = self.frames.plan_damage(surface, damage, PanelWaveform::Du) else {
+             return Ok(());
+         };
+@@ -11878,13 +11990,28 @@ impl Painter {
              let y = usize::try_from(update.region.y).map_err(|_| out_of_surface())?;
              let width = usize::try_from(update.region.width).map_err(|_| out_of_surface())?;
              let height = usize::try_from(update.region.height).map_err(|_| out_of_surface())?;
@@ -1664,6 +1858,7 @@ index 5c4dd1f..24e4572 100644
          id: "rss",
          title: "Feeds",
 diff --git a/examples/books/src/main.rs b/examples/books/src/main.rs
+index bdc7af4..92b3323 100644
 --- a/examples/books/src/main.rs
 +++ b/examples/books/src/main.rs
 @@ -519,6 +519,7 @@ struct Books {
@@ -1727,6 +1922,28 @@ diff --git a/examples/books/src/main.rs b/examples/books/src/main.rs
              context.launch("audiobook");
              return;
          }
+@@ -6328,6 +6331,21 @@ mod tests {
+         assert_eq!(runner.app().described, described);
+     }
+
++    #[test]
++    fn vision5_reading_home_keeps_library_but_omits_unavailable_audio() {
++        let mut books = Books::empty();
++        books.has_audiobook = false;
++        let mut runner = AppRunner::new(books);
++        runner.start();
++        let home = shown(runner.device_result(letters(&["Letter"])));
++        let layout = home.layout_with(&CLARA_BW_METRICS, &Chrome::with_back(true));
++        assert!(layout.rect_of_action(action_id("shelf-library")).is_some());
++        assert!(layout.rect_of_action(action_id("shelf-audio")).is_none());
++        assert!(!runner.action(action_id("shelf-audio")).iter().any(
++            |command| matches!(command, Command::Launch(name) if name == "audiobook")
++        ));
++    }
++
+     #[test]
+     fn audio_launches_the_audiobook_library() {
+         let mut runner = on_a_named_shelf(None);
 diff --git a/crates/kobo-image/src/lib.rs b/crates/kobo-image/src/lib.rs
 index f29b4bc..4af865f 100644
 --- a/crates/kobo-image/src/lib.rs
@@ -1747,3 +1964,572 @@ index f29b4bc..4af865f 100644
      // Transparency is composited onto the same white paper the renderer
      // clears to. Discarding alpha first turns a transparent black logo into a
      // black rectangle. Luminance uses perceptual channel weights rather than
+diff --git a/crates/kobod/src/device/quick_light.rs b/crates/kobod/src/device/quick_light.rs
+new file mode 100644
+index 0000000..fcb6df0
+--- /dev/null
++++ b/crates/kobod/src/device/quick_light.rs
+@@ -0,0 +1,298 @@
++//! The standalone reader's top-right shortcut, also on full-screen pages.
++use super::{metrics_for, physical_feedback_rect, put_back, scheme_now, trace, Hosted};
++use kobo_hal::frontlight::Frontlight;
++use kobo_hal::touch::TouchEvent;
++use kobo_policy::DeviceServices;
++use kobo_ui::{
++    ActionId, BandAlign, BandSlot, Chrome, ControlState, Emphasis, Layout, Node, NodeId, Rect,
++    Screen, SlotWidth, Surface,
++};
++
++const CLOSE: ActionId = ActionId(9200);
++const DIM: ActionId = ActionId(9201);
++const BRIGHT: ActionId = ActionId(9202);
++const OFF: ActionId = ActionId(9203);
++const HALF: ActionId = ActionId(9204);
++const COOLER: ActionId = ActionId(9205);
++const WARMER: ActionId = ActionId(9206);
++const COOL: ActionId = ActionId(9207);
++const WARM: ActionId = ActionId(9208);
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) enum Hit {
++    Open,
++    Button(ActionId),
++    Ignore,
++}
++
++#[derive(Default)]
++pub(super) struct Gesture(Option<Hit>);
++
++impl Gesture {
++    // Capture from contact through release so a dismissal never turns a page.
++    pub(super) fn touch(&mut self, event: TouchEvent, app: &Hosted, bar: Option<&Bar>) -> Option<Hit> {
++        let at = |x, y| {
++            let physical = crate::device_metrics();
++            let (x, y) = kobo_ui::logical_point_with_turn(
++                app.orientation,
++                app.landscape_turn,
++                physical.width,
++                physical.height,
++                i32::try_from(x).ok()?,
++                i32::try_from(y).ok()?,
++            );
++            let metrics = physical.oriented(app.orientation);
++            hit(x, y, metrics.width, metrics.height, bar)
++        };
++        match event {
++            TouchEvent::Down { x, y } => self.0 = at(x, y),
++            TouchEvent::Up { x, y } => return self.release(at(x, y), bar.is_some()),
++            TouchEvent::Cancel | TouchEvent::Pinch { .. } => {
++                return (self.0.take().is_some() || bar.is_some()).then_some(Hit::Ignore);
++            }
++            TouchEvent::Move { .. } => {}
++        }
++        (self.0.is_some() || bar.is_some()).then_some(Hit::Ignore)
++    }
++
++    fn release(&mut self, end: Option<Hit>, open: bool) -> Option<Hit> {
++        match self.0.take() {
++            Some(start) if Some(start) == end => Some(start),
++            Some(_) => Some(Hit::Ignore),
++            None => open.then_some(Hit::Ignore),
++        }
++    }
++}
++
++fn hit(x: i32, y: i32, width: i32, height: i32, bar: Option<&Bar>) -> Option<Hit> {
++    let unit = width.min(height) / 20;
++    let corner = (width - 4 * unit..width).contains(&x) && (0..unit).contains(&y);
++    let Some(bar) = bar else {
++        return corner.then_some(Hit::Open);
++    };
++    if corner || y >= bar.bottom {
++        return Some(Hit::Button(CLOSE));
++    }
++    Some(bar.layout.hit_test(x, y).map_or(Hit::Ignore, Hit::Button))
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++struct Levels {
++    brightness: u8,
++    warmth: Option<u8>,
++}
++
++impl Levels {
++    fn target(mut self, action: ActionId) -> Self {
++        let level = self.brightness;
++        match action {
++            DIM if level <= 10 => self.brightness = level.saturating_sub(1),
++            DIM => self.brightness = (level - 1) / 5 * 5,
++            BRIGHT if level < 10 => self.brightness = level + 1,
++            BRIGHT => self.brightness = (level / 5 + 1).saturating_mul(5).min(100),
++            OFF => self.brightness = 0,
++            HALF => self.brightness = 50,
++            _ => self.warmth = self.warmth.map(|v| match action {
++                COOLER => v.saturating_sub(10),
++                WARMER => v.saturating_add(10).min(100),
++                COOL => 0,
++                WARM => 100,
++                _ => v,
++            }),
++        }
++        self
++    }
++
++    fn screen(self) -> Screen {
++        let mut id = 0;
++        let mut next = || {
++            id += 1;
++            NodeId(id)
++        };
++        let mut row = |label: String, buttons: &[(ActionId, &str)]| {
++            let mut slots = vec![BandSlot::new(
++                SlotWidth::Fill,
++                vec![Node::Text { id: next(), text: label, links: Vec::new() }],
++            )];
++            for &(action, label) in buttons {
++                slots.push(BandSlot::new(
++                    SlotWidth::Fixed(if action == CLOSE { 190 } else { 132 }),
++                    vec![Node::Button {
++                        id: next(),
++                        action,
++                        label: label.to_owned(),
++                        state: ControlState::Enabled,
++                        emphasis: Emphasis::Normal,
++                    }],
++                ));
++            }
++            Node::Band { id: next(), align: BandAlign::Middle, slots }
++        };
++        let mut nodes = vec![
++            row("Quick light".into(), &[(CLOSE, "Close")]),
++            row(
++                format!("Brightness {}%", self.brightness),
++                &[(DIM, "−"), (BRIGHT, "+"), (OFF, "Off"), (HALF, "50%")],
++            ),
++        ];
++        if let Some(warmth) = self.warmth {
++            nodes.push(row(
++                format!("Warmth {warmth}%"),
++                &[(COOLER, "−"), (WARMER, "+"), (COOL, "0%"), (WARM, "100%")],
++            ));
++        }
++        Screen::new(0, nodes)
++    }
++}
++
++pub(super) struct Bar {
++    levels: Levels,
++    layout: Layout,
++    bottom: i32,
++    region: Rect,
++    frame: Surface,
++}
++
++impl Bar {
++    // Keep app pixels untouched, even when the clock or app redraws underneath.
++    pub(super) fn over(&self, base: &Surface) -> Surface {
++        let mut frame = base.clone();
++        put_back(&mut frame, &self.frame, self.region);
++        frame
++    }
++
++    fn draw(
++        levels: Levels,
++        orientation: kobo_ui::Orientation,
++        turn: kobo_ui::LandscapeTurn,
++        appearance: kobo_ui::Appearance,
++    ) -> Option<Self> {
++        let screen = levels.screen();
++        let physical = metrics_for(&screen);
++        let logical = physical.oriented(orientation);
++        let chrome = Chrome::with_back(false).with_appearance(appearance).with_scheme(scheme_now());
++        let layout = screen.layout_with(&logical, &chrome);
++        let last = layout.rect_of_action(if levels.warmth.is_some() { WARM } else { HALF })?;
++        let bottom = (last.y + last.height + 16).min(logical.height);
++        let rect = Rect { x: 0, y: 0, width: logical.width, height: bottom };
++        let region = physical_feedback_rect(rect, orientation, turn, &physical);
++        let mut frame = Surface::new(
++            usize::try_from(physical.width).ok()?,
++            usize::try_from(physical.height).ok()?,
++        );
++        kobo_ui::render_oriented_with_turn(
++            &screen, &physical, &chrome, &(), &mut frame, None, orientation, turn,
++        );
++        let line = Rect { y: bottom - 3, height: 3, ..rect };
++        frame.fill_rect(
++            physical_feedback_rect(line, orientation, turn, &physical),
++            kobo_ui::tone::INK,
++        );
++        Some(Self { levels, layout, bottom, region, frame })
++    }
++
++    pub(super) fn update(
++        bar: &mut Option<Self>,
++        hit: Hit,
++        app: &Hosted,
++        light: &Frontlight,
++        mapping: kobo_profile::Warmth,
++        services: &mut DeviceServices,
++        appearance: kobo_ui::Appearance,
++    ) -> bool {
++        let levels = match hit {
++            Hit::Ignore => return false,
++            Hit::Open => {
++                let Some(brightness) = light.percent() else { return false };
++                Levels { brightness, warmth: light.warmth(mapping).ok().map(|v| v.percent) }
++            }
++            Hit::Button(CLOSE) => return bar.take().is_some(),
++            Hit::Button(action) => {
++                let Some(current) = bar.as_ref().map(|b| b.levels) else { return false };
++                let target = current.target(action);
++                let result = if target.brightness != current.brightness {
++                    light.set(target.brightness).map(|brightness| {
++                        services.observe_frontlight(brightness);
++                        Levels { brightness, ..current }
++                    })
++                } else if let Some(percent) = target.warmth.filter(|_| target.warmth != current.warmth) {
++                    light.set_warmth(mapping, percent).map(|v| Levels {
++                        warmth: Some(v.percent),
++                        ..current
++                    })
++                } else {
++                    return false;
++                };
++                match result {
++                    Ok(levels) => levels,
++                    Err(error) => {
++                        trace(&format!("quick light: {error}"));
++                        return false;
++                    }
++                }
++            }
++        };
++        *bar = Self::draw(levels, app.orientation, app.landscape_turn, appearance);
++        true
++    }
++}
++
++#[cfg(test)]
++mod vision5_tests {
++    use super::*;
++
++    #[test]
++    fn only_a_tap_entirely_in_the_corner_opens_the_bar() {
++        for (w, h) in [(1264, 1680), (1680, 1264)] {
++            let start = hit(w - 50, 20, w, h, None);
++            assert_eq!(start, Some(Hit::Open));
++            assert_eq!(hit(0, 20, w, h, None), None);
++            assert_eq!(hit(w - 50, 100, w, h, None), None);
++            assert_eq!(Gesture(start).release(start, false), start);
++            assert_eq!(Gesture(start).release(None, false), Some(Hit::Ignore));
++            assert_eq!(Gesture(None).release(start, false), None);
++            assert_eq!(Gesture(None).release(None, true), Some(Hit::Ignore));
++        }
++    }
++
++    #[test]
++    fn buttons_hit_in_both_orientations_and_the_page_stays_intact() {
++        use kobo_ui::{Appearance, LandscapeTurn, Orientation};
++        let levels = Levels { brightness: 30, warmth: Some(40) };
++        for (orientation, turn) in [
++            (Orientation::Portrait, LandscapeTurn::Clockwise),
++            (Orientation::Landscape, LandscapeTurn::Clockwise),
++            (Orientation::Landscape, LandscapeTurn::CounterClockwise),
++        ] {
++            let metrics = crate::device_metrics().oriented(orientation);
++            let bar = Bar::draw(levels, orientation, turn, Appearance::Grey).expect("light bar");
++            let at = |x, y| hit(x, y, metrics.width, metrics.height, Some(&bar));
++            for action in [CLOSE, DIM, BRIGHT, OFF, HALF, COOLER, WARMER, COOL, WARM] {
++                let r = bar.layout.rect_of_action(action).expect("button");
++                assert_eq!(at(r.x + r.width / 2, r.y + r.height / 2), Some(Hit::Button(action)));
++            }
++            assert_eq!(at(1, bar.bottom), Some(Hit::Button(CLOSE)));
++            assert_eq!(at(metrics.width - 1, 1), Some(Hit::Button(CLOSE)));
++            let mut page = Surface::new(bar.frame.width, bar.frame.height);
++            page.pixels.fill(127);
++            let composed = bar.over(&page);
++            assert_ne!(composed.pixels, page.pixels);
++            assert!(page.pixels.iter().all(|&v| v == 127));
++        }
++    }
++
++    #[test]
++    fn levels_stop_at_the_ends_and_do_not_move_each_other() {
++        let off = Levels { brightness: 0, warmth: Some(0) };
++        assert_eq!(off.target(DIM).target(COOLER), off);
++        assert_eq!(off.target(BRIGHT).brightness, 1);
++        assert_eq!(off.target(HALF).target(DIM).brightness, 45);
++        assert_eq!(off.target(HALF).target(BRIGHT).brightness, 55);
++        assert_eq!(off.target(HALF).target(OFF), off);
++        assert_eq!(off.target(WARMER).warmth, Some(10));
++        assert_eq!(off.target(WARM).target(COOLER).warmth, Some(90));
++        assert_eq!(off.target(WARM).target(WARMER).target(COOL), off);
++        let full = Levels { brightness: 100, warmth: None };
++        assert_eq!(full.target(BRIGHT).target(WARM), full);
++    }
++}
+diff --git a/examples/books/src/stats.rs b/examples/books/src/stats.rs
+index 454eee5..7e2244f 100644
+--- a/examples/books/src/stats.rs
++++ b/examples/books/src/stats.rs
+@@ -129,7 +129,7 @@ impl Books {
+         if places.len() > 5 {
+             return None;
+         }
+-        if places.len() < 5 {
++        if self.has_audiobook && places.len() < 5 {
+             places.push(("shelf-audio", "Audio", Glyph::Headphones));
+         }
+         let base = screen.nav_bar_marked(0, places);
+diff --git a/examples/launcher/src/main.rs b/examples/launcher/src/main.rs
+index 89ed257..aa11e4d 100644
+--- a/examples/launcher/src/main.rs
++++ b/examples/launcher/src/main.rs
+@@ -7,7 +7,7 @@
+ //! applications. If the launcher cannot be expressed with the public SDK, the
+ //! SDK is not good enough yet, so keeping it honest here is the point.
+ //!
+-//! Returning to the stock reader is a first-class, always-visible destination
++//! On a reader running Nickel, returning to it is a first-class destination
+ //! rather than something hidden in a menu. The reader is not an application and
+ //! cannot be one: it owns the framebuffer, input, power and Wi-Fi while it
+ //! runs, and its lifecycle belongs to vendor init. Showing it again means
+@@ -147,6 +147,7 @@ struct Startup {
+
+ #[derive(Default)]
+ struct Launcher {
++    standalone: bool,
+     startup: Option<Startup>,
+     view: View,
+     /// Which page of entries is showing.
+@@ -310,9 +311,11 @@ impl Launcher {
+
+     fn browser_tab(&self, context: &Context) -> Option<usize> {
+         let position = self.installed.iter().position(|app| app.id == "browser")?;
++        let labels = ["Apps", "Books", "Browse", "Settings", "Kobo reader"];
++        let count = if self.standalone { 4 } else { 5 };
+         context
+             .metrics()
+-            .nav_labels_fit(&["Apps", "Books", "Browse", "Settings", "Kobo reader"])
++            .nav_labels_fit(&labels[..count])
+             .then_some(ENTRIES.len() + position)
+     }
+
+@@ -383,8 +386,10 @@ impl Launcher {
+             ("home", "Apps", Glyph::App),
+             ("books", "Books", Glyph::Book),
+             ("settings", "Settings", Glyph::Settings),
+-            ("reader", "Kobo reader", Glyph::Reader),
+         ];
++        if !self.standalone {
++            tabs.push(("reader", "Kobo reader", Glyph::Reader));
++        }
+         if self.browser_tab(context).is_some() {
+             tabs.insert(2, ("open-browser", "Browse", Glyph::Globe));
+         }
+@@ -509,6 +514,7 @@ impl KoboApp for Launcher {
+     }
+
+     fn on_start(&mut self, context: &mut Context) {
++        self.standalone = std::env::var_os("COBALT_STANDALONE").is_some_and(|v| v == "1");
+         context.applications().installed();
+         context.device().read_identity();
+         // Asked only when there are notes for this version to show. Every
+@@ -663,7 +669,7 @@ impl KoboApp for Launcher {
+             self.show(context);
+             return;
+         }
+-        if action == action_id("reader") {
++        if !self.standalone && action == action_id("reader") {
+             self.view = View::Leaving;
+             // The screen is painted before leaving so the panel explains the
+             // wait. E Ink holds the last image at zero power, so this costs one
+@@ -725,6 +731,9 @@ impl KoboApp for Launcher {
+         }
+         match (request, result) {
+             (DeviceRequest::ListInstalledApps, DeviceResult::Apps { mut entries }) => {
++                if self.standalone {
++                    entries.retain(|app| app.id != "audiobook");
++                }
+                 entries.sort_by(|left, right| {
+                     left.title
+                         .to_ascii_lowercase()
+@@ -1662,6 +1671,28 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn vision5_has_neither_a_reader_exit_nor_an_audio_tile() {
++        use kobo_sdk::KoboApp;
++        let mut launcher = Launcher {
++            standalone: true,
++            ..Launcher::default()
++        };
++        let mut context = kobo_sdk::Context::default();
++        launcher.on_device_result(
++            &mut context,
++            DeviceRequest::ListInstalledApps,
++            installed(&["Audiobook", "Panels"]),
++        );
++        assert_eq!(launcher.installed.len(), 1);
++        assert_eq!(launcher.installed[0].id, "panels");
++        let layout = launcher.home(&context).layout_with(&CLARA_BW_METRICS, &Chrome::with_back(false));
++        assert!(layout.rect_of_action(action_id("reader")).is_none());
++        assert!(layout.rect_of_action(action_id("books")).is_some());
++        launcher.on_action(&mut context, action_id("reader"));
++        assert!(!matches!(launcher.view, View::Leaving));
++    }
++
+     #[test]
+     fn default_grid_uses_the_extra_height_of_a_larger_panel() {
+         let names: Vec<_> = (1..=20).map(|i| format!("App {i}")).collect();
+diff --git a/examples/settings/src/main.rs b/examples/settings/src/main.rs
+index c2d5f29..d4cefab 100644
+--- a/examples/settings/src/main.rs
++++ b/examples/settings/src/main.rs
+@@ -787,6 +787,9 @@ struct Settings {
+     /// Where the last tap on the control stands, as for the sleep switch:
+     /// further taps wait for a save in flight, so a refusal undoes one tap.
+     appearance_save: SleepSave,
++    // The standalone runtime drives brightness and warmth independently and
++    // answers writes with the accepted value. Older hosts need verification.
++    split_light: bool,
+     light: LightState,
+     light_step: Option<LightStep>,
+     warmth: WarmthState,
+@@ -2536,6 +2539,7 @@ impl Settings {
+         if to == standing {
+             return;
+         }
++        let pending = self.light_step.is_some();
+         self.light_step = Some(LightStep {
+             from: self.light_step.map_or(level, |step| step.from),
+             to,
+@@ -2544,6 +2548,12 @@ impl Settings {
+         // Should the answer put a banner up and split the page, it stays on
+         // the control that was tapped.
+         self.light_page = 0;
++        if self.split_light {
++            if !pending {
++                context.device().set_frontlight(to);
++            }
++            return;
++        }
+         if self.held_level.is_some() {
+             // Still waiting on the warmth: the step that goes out is the
+             // latest one asked for.
+@@ -2626,6 +2636,7 @@ impl Settings {
+         if to == standing {
+             return;
+         }
++        let pending = self.warmth_step.is_some();
+         self.warmth_step = Some(LightStep {
+             from: self.warmth_step.map_or(warmth.step, |step| step.from),
+             to,
+@@ -2635,6 +2646,9 @@ impl Settings {
+         // is nothing for a later brightness step to keep first.
+         self.warmth_set = true;
+         self.light_page = 1;
++        if self.split_light && pending {
++            return;
++        }
+         context.device().set_warmth(
+             WarmthLevel {
+                 step: to,
+@@ -3404,6 +3418,7 @@ impl KoboApp for Settings {
+             View::Storage => self.storage.open(context),
+             View::Battery => context.device().read_battery_detail(),
+             View::Light => self.read_light(context),
++            View::Home if self.split_light => self.read_light(context),
+             _ => {}
+         }
+     }
+@@ -3420,6 +3435,7 @@ impl KoboApp for Settings {
+     }
+
+     fn on_start(&mut self, context: &mut Context) {
++        self.split_light = std::env::var_os("COBALT_STANDALONE").is_some_and(|v| v == "1");
+         self.address = Self::read_address();
+         Self::refresh(context);
+         self.show(context);
+@@ -3707,6 +3723,48 @@ impl KoboApp for Settings {
+             self.show(context);
+             return;
+         }
++        // One write in flight per control. A read queued before a tap cannot
++        // settle it. Keep the last successful level in case the next write
++        // fails, but paint only the final answer in a burst.
++        if self.split_light {
++            match (&request, &result) {
++                (DeviceRequest::ReadFrontlight, _) if self.light_step.is_some() => return,
++                (DeviceRequest::ReadWarmth, _) if self.warmth_step.is_some() => return,
++                (
++                    DeviceRequest::SetFrontlight { percent },
++                    DeviceResult::Frontlight { percent: set },
++                ) => {
++                    self.light = LightState::Level((*set).min(100));
++                    if let Some(step) = self.light_step.filter(|step| step.to != *percent) {
++                        context.device().set_frontlight(step.to);
++                        return;
++                    }
++                    self.light_step = None;
++                    self.settled(Topic::Light);
++                    self.show(context);
++                    return;
++                }
++                (
++                    DeviceRequest::SetWarmth { percent },
++                    DeviceResult::Warmth { percent: set, steps },
++                ) => {
++                    let mut warmth = WarmthLevel::new(*set, *steps);
++                    self.warmth = WarmthState::Level(warmth);
++                    if let Some(step) = self.warmth_step {
++                        warmth.step = step.to.min(warmth.last);
++                        if warmth.percent() != *percent {
++                            context.device().set_warmth(warmth.percent());
++                            return;
++                        }
++                    }
++                    self.warmth_step = None;
++                    self.settled(Topic::Warmth);
++                    self.show(context);
++                    return;
++                }
++                _ => {}
++            }
++        }
+         // Any answer to a warmth that was set lets a waiting brightness
+         // step go. Answers come back in the order they were asked for, so
+         // the first is the one the step was waiting on.
+@@ -8772,6 +8830,31 @@ mod tests {
+             .collect()
+     }
+
++    #[test]
++    fn vision5_coalesces_taps_and_ignores_old_reads() {
++        use kobo_sdk::KoboApp;
++        let mut settings = light_and_warmth_at(20, 5);
++        settings.split_light = true;
++        let mut context = kobo_sdk::Context::default();
++        for _ in 0..3 {
++            settings.on_action(&mut context, action_id(super::BRIGHTER));
++            settings.on_action(&mut context, action_id(super::WARMER));
++        }
++        let level = |percent| DeviceRequest::SetFrontlight { percent };
++        let colour = |percent| DeviceRequest::SetWarmth { percent };
++        assert_eq!(light_requests(&mut context), [level(25), colour(60)]);
++        settings.on_device_result(&mut context, DeviceRequest::ReadFrontlight, DeviceResult::Frontlight { percent: 5 });
++        settings.on_device_result(&mut context, DeviceRequest::ReadWarmth, warmth_answer(0));
++        settings.on_device_result(&mut context, level(25), DeviceResult::Frontlight { percent: 25 });
++        settings.on_device_result(&mut context, colour(60), warmth_answer(60));
++        assert_eq!(light_requests(&mut context), [level(35), colour(80)]);
++        settings.on_device_result(&mut context, level(35), DeviceResult::Frontlight { percent: 35 });
++        settings.on_device_result(&mut context, colour(80), warmth_answer(80));
++        assert!(light_requests(&mut context).is_empty());
++        assert_eq!(settings.light_summary(), "35% · Warmth 8 of 10");
++        assert!(settings.light_step.is_none() && settings.warmth_step.is_none());
++    }
++
+     fn warmth_answer(percent: u8) -> DeviceResult {
+         DeviceResult::Warmth { percent, steps: 11 }
+     }

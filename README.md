@@ -114,7 +114,21 @@ epdc_test --events 30    # press each page button, tap each corner
   itself in this mode, because its releases are built for the Kobo software.
 
 The profile stays "provisional" in Cobalt's terms, so it asks before it runs.
-Standby is not set up in the RAM image.
+The standalone launcher omits the exit to Nickel and the Audio tile. Books
+also hides Audio on its Reading and Library screens.
+
+### Quick light and Power
+
+Tap the upper-right corner by the battery, even when a book or comic hides
+the status bar. Use minus, plus or a preset to change brightness and warmth.
+Tap **Close**, the corner again or anywhere below the controls to resume
+reading. Settings also accepts rapid taps and sends the latest requested
+level once the previous write finishes.
+
+A short Power press saves app state, shows the sleep screen and turns off
+the light. A second press restores the previous brightness and app. The RAM
+image keeps its wake lock, so the CPU and Wi-Fi can still use power and the
+automatic restart timer still runs. Kernel suspend remains unverified.
 
 ## The shim
 

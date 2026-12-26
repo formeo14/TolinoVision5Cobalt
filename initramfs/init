@@ -237,14 +237,6 @@ ifconfig lo 127.0.0.1 up
 echo on >/sys/power/state
 echo ramtest >/sys/power/wake_lock
 
-# Use the shortest nonzero brightness ramp in each direction. Leave the
-# on/off ramps and any existing driver settings alone.
-for ramp in /sys/class/backlight/lm3630a_led/ramp_up /sys/class/backlight/lm3630a_led/ramp_down; do
-	if [ -w "$ramp" ] && [ "$(cat "$ramp" 2>/dev/null)" = 0 ]; then
-		echo 1 >"$ramp" 2>/dev/null || true
-	fi
-done
-
 log "kernel $(uname -r)"
 log "restarting in $MINUTES minutes unless /tmp/stay exists"
 rescue

@@ -240,6 +240,8 @@ step_cobalt-tests() {
 	(
 		cd "$COBALT"
 		cargo test --locked --package kobo-profile --package kobo-abi --package kobo-hal --all-features
+		cargo test --locked --package kobod --features kobod/device-write --package kobo-books \
+			--package kobo-launcher --package kobo-settings --bins vision5_
 	)
 }
 

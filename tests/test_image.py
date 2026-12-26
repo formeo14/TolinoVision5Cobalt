@@ -260,7 +260,11 @@ class ScriptTest(unittest.TestCase):
     def test_the_patch_brings_every_module_it_declares(self):
         patch = (SCRIPTS.parent / "patches" / "cobalt-vision5.patch").read_text(encoding="utf-8")
         for part in patch.split("diff --git ")[1:]:
-            folder = re.match(r"a/(\S+)/", part)[1]
+            source = pathlib.PurePosixPath(re.match(r"a/(\S+)", part)[1])
+            # Rust resolves children of device.rs inside device/, while
+            # crate roots and mod.rs look beside the declaring file.
+            root = source.name in {"lib.rs", "main.rs", "mod.rs"}
+            folder = source.parent if root else source.with_suffix("")
             for module in re.findall(r"^\+(?:pub )?mod (\w+);", part, re.MULTILINE):
                 self.assertIn(f"\n+++ b/{folder}/{module}.rs\n", patch)
 

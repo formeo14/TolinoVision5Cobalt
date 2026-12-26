@@ -1470,7 +1470,7 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..709804b 100644
+index 41744b0..08c32d9 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
 @@ -36,6 +36,7 @@
@@ -1687,6 +1687,35 @@ index 41744b0..709804b 100644
              quiet = matches!(received, Err(RecvTimeoutError::Timeout));
              match received {
                  Ok(Event::Stopping(number)) => {
+@@ -5687,23 +5782,23 @@ fn host_applications(
+                         }
+                         GpioEvent::Button {
+                             button: gpio::Button::Power,
+-                            pressed,
++                            pressed: down,
+                         } => {
+                             // The press that woke a reader asleep in place
+                             // arrives once it is awake. Spent on waking, as
+                             // a press during preparation is, so its release
+                             // does not put the reader straight back to sleep.
+-                            let waking = pressed && wake_watch.waking_press(navigation_millis);
+-                            if pressed {
++                            let waking = down && wake_watch.waking_press(navigation_millis);
++                            if down {
+                                 wake_watch.owner();
+                             }
+                             let action = power_button.event(
+-                                pressed,
++                                down,
+                                 waking || power.state() != kobod::power::State::Awake,
+                             );
+                             trace(&format!(
+                                 "power button {}: {action:?} ({:?})",
+-                                if pressed { "down" } else { "up" },
++                                if down { "down" } else { "up" },
+                                 power.state()
+                             ));
+                             match action {
 @@ -5715,21 +5810,54 @@ fn host_applications(
                                      }
                                  }

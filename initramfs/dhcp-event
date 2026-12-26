@@ -1,0 +1,13 @@
+#!/bin/sh
+# udhcpc calls this as: dhcp-event EVENT, with the lease in the environment.
+# shellcheck disable=SC2154
+case $1 in
+deconfig) ip -4 addr flush dev "$interface" ;;
+bound | renew)
+	ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+	[ -z "$router" ] || ip route replace default via "${router%% *}" dev "$interface"
+	[ -z "$dns" ] || for server in $dns; do
+		echo "nameserver $server"
+	done >/etc/resolv.conf
+	;;
+esac

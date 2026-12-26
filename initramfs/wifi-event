@@ -1,0 +1,8 @@
+#!/bin/sh
+# wpa_cli calls this as: wifi-event INTERFACE CONNECTED|DISCONNECTED
+killall udhcpc 2>/dev/null
+case $2 in
+CONNECTED) udhcpc -f -i "$1" -s /sbin/dhcp-event >>/tmp/wifi.log 2>&1 & ;;
+# Not ifconfig: setting an address there switches the interface on again.
+DISCONNECTED) ip -4 addr flush dev "$1" ;;
+esac

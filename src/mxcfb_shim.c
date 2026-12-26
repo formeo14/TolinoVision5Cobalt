@@ -121,18 +121,29 @@ static int dispatch_ioctl(int fd, unsigned long request, void *argument)
 
 #ifdef SHIM_TEST
 /*
- * Host test entry point: only known argument-bearing requests pull va_arg,
- * so argumentless ioctls such as FIOCLEX or RTC_AIE_ON never read missing args.
+ * Host test entry point: only requests that carry an argument pull va_arg, so
+ * argumentless ones such as FIOCLEX or RTC_AIE_ON never read a missing one.
+ * Requests older than the size and direction bits have to be told by number.
  */
 static int takes_argument(unsigned long request)
 {
+	if (request >> 16)
+		return 1;
 	switch (request) {
-	case SEND_UPDATE_NTX:
-	case WAIT_MARKER_U32:
-	case 0x1234:
+	case 0x540C: /* TIOCEXCL */
+	case 0x540D: /* TIOCNXCL */
+	case 0x541D: /* TIOCCONS */
+	case 0x5422: /* TIOCNOTTY */
+	case 0x5427: /* TIOCSBRK */
+	case 0x5428: /* TIOCCBRK */
+	case 0x5450: /* FIONCLEX */
+	case 0x5451: /* FIOCLEX */
+		return 0;
+	case 0x1234: /* the test's own */
 		return 1;
 	}
-	return ((request >> 30) & 3UL) != 0 || ((request >> 16) & 0x3FFFUL) != 0;
+	/* The framebuffer's and the terminal's. */
+	return request >> 8 == 0x46 || (request >= 0x5400 && request <= 0x545F);
 }
 
 EXPORT int ioctl(int fd, unsigned long request, ...)

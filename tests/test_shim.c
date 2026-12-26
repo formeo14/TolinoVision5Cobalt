@@ -102,5 +102,9 @@ int main(void)
 	seen_size = 0;
 	check(shim_ioctl(3, 0x4600, &other) == 0 && seen_argument == &other,
 	      "an old style request keeps its argument");
+	check(shim_ioctl(3, 0x5401, &other) == 0 && seen_argument == &other,
+	      "TCGETS keeps its argument");
+	check(shim_ioctl(3, 0x5422) == 0 && seen_request == 0x5422 && !seen_argument,
+	      "TIOCNOTTY without argument sends none");
 	return failures != 0;
 }

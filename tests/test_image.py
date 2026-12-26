@@ -5,7 +5,9 @@ import hashlib
 import importlib.util
 import io
 import pathlib
+import re
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -20,6 +22,8 @@ ram = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ram)
 
 KERNEL = b"kernel" * 1000
+MODULE = (b"\x7fELF\x01\x01\x01".ljust(16, b"\0") + b"\x01\0\x28\0" +
+          b"vermagic=3.0.35-gd4fd989-dirty preempt mod_unload ARMv7 \0")
 
 
 def regular(path, data, mode=0o755):
@@ -46,8 +50,16 @@ class ImageTest(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def build(self, *arguments):
-        return ram.build(*arguments, allow_unknown_stock=True)
+    def build(self, *arguments, **options):
+        return ram.build(*arguments, allow_unknown_stock=True, **options)
+
+    def added(self, *arguments, **options):
+        """Path to (mode, data) of what `build` puts behind the archive."""
+        image = self.build(self.stock, self.initramfs, *arguments, **options)
+        ramdisk = ram.read_image(self.write("out.img", image))[2]
+        first = len(ram.pad(self.initramfs.read_bytes(), 4))
+        self.assertEqual(ram.extract(ramdisk[:first], "init"), b"test")
+        return {name: (mode, data) for name, mode, data in ram.unpack(ramdisk[first:], "out.img")}
 
     def assert_refused(self, reason, *arguments):
         with self.assertRaises(SystemExit) as refusal:
@@ -66,12 +78,41 @@ class ImageTest(unittest.TestCase):
         changed = [i for i, pair in enumerate(zip(before, fields)) if pair[0] != pair[1]]
         self.assertEqual(changed, [3, 13])
 
-    def test_adbd_follows_the_archive_on_a_word_boundary(self):
-        image = self.write("out.img", self.build(self.stock, self.initramfs, b"daemon"))
-        ramdisk = ram.read_image(image)[2]
-        first = len(ram.pad(self.initramfs.read_bytes(), 4))
-        self.assertEqual(ram.extract(ramdisk[:first], "init"), b"test")
-        self.assertEqual(ram.extract(ramdisk[first:], "sbin/adbd"), b"daemon")
+    def test_adbd_follows_the_archive_with_an_empty_property_area(self):
+        added = self.added(b"daemon")
+        self.assertEqual(set(added), {"sbin/adbd", "dev/__properties__"})
+        self.assertEqual(added["sbin/adbd"], (stat.S_IFREG | 0o750, b"daemon"))
+        mode, area = added["dev/__properties__"]
+        self.assertEqual(mode, stat.S_IFREG | 0o444)
+        self.assertEqual(struct.unpack_from("<4I", area), (0, 0, 0x504F5250, 0xFC6ED0AB))
+        self.assertEqual(len(area), 4096)
+        self.assertFalse(any(area[16:]))
+
+    def test_the_wifi_module_follows_the_archive_in_its_own_directory(self):
+        added = self.added(wifi_module=MODULE)
+        self.assertEqual(list(added), ["lib", "lib/modules", "lib/modules/8189fs.ko"])
+        self.assertTrue(stat.S_ISDIR(added["lib"][0]) and stat.S_ISDIR(added["lib/modules"][0]))
+        self.assertEqual(added["lib/modules/8189fs.ko"], (stat.S_IFREG | 0o644, MODULE))
+
+    def test_a_module_for_another_kernel_is_refused(self):
+        for module in (b"", b"junk", MODULE.replace(b"3.0.35-gd4fd989-dirty", b"3.0.35"),
+                       MODULE.replace(b"\x28\0", b"\x3e\0", 1)):
+            with self.assertRaises(SystemExit) as refusal:
+                self.build(self.stock, self.initramfs, wifi_module=module)
+            self.assertIn("Wi-Fi module", str(refusal.exception))
+
+    def test_storage_is_only_marked_on_request(self):
+        self.assertEqual(list(self.added(storage=True)), ["etc", "etc/mount-onboard"])
+        for options in ({}, {"adbd": b"daemon"}, {"wifi_module": MODULE}):
+            image = self.build(self.stock, self.initramfs, **options)
+            ramdisk = ram.read_image(self.write("plain.img", image))[2]
+            names = [name for name, _, _ in ram.unpack(ramdisk, "plain.img")]
+            self.assertNotIn("etc/mount-onboard", names)
+
+    def test_an_initramfs_that_already_mounts_storage_is_refused(self):
+        marked = [regular("init", b"test"), ("etc", stat.S_IFDIR | 0o755, b"", (0, 0)),
+                  regular("etc/mount-onboard", b"")]
+        self.assert_initramfs_refused("--enable-storage", mkcpio.pack(marked))
 
     def test_other_boards_and_damaged_images_are_refused(self):
         other = self.write("other.img", stock_image(b"\x1f\x8b", b"ntx_6sll"))
@@ -104,6 +145,16 @@ class ImageTest(unittest.TestCase):
                 ram.main()
         self.assertTrue(output.exists())
         self.assertIn("NOT the known 16.2.0 image", printed.getvalue())
+        self.assertIn("storage: not mounted", printed.getvalue())
+        module = self.write("8189fs.ko", MODULE)
+        with mock.patch.object(sys, "argv", command + [
+                "--allow-unknown-stock", "--wifi-module", str(module), "--enable-storage"]):
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                ram.main()
+        self.assertIn("storage: /dev/mmcblk0p4", printed.getvalue())
+        ramdisk = ram.read_image(output)[2]
+        self.assertEqual(ram.extract(ramdisk, "lib/modules/8189fs.ko"), MODULE)
+        self.assertEqual(ram.extract(ramdisk, "etc/mount-onboard"), b"")
 
     def test_a_broken_initramfs_is_refused(self):
         good = self.initramfs.read_bytes()
@@ -163,6 +214,18 @@ class ImageTest(unittest.TestCase):
         self.assertIn(b"bin/sh\0", archive)
         self.assertIn(b"busybox", archive)
         self.assertEqual(mkcpio.pack([]), mkcpio.pack([]))
+
+
+class ScriptTest(unittest.TestCase):
+    def test_only_the_book_partition_ever_gets_a_block_device(self):
+        nodes = []
+        for path in (SCRIPTS.parent / "initramfs").iterdir():
+            script = path.read_text()
+            nodes += re.findall(r"mknod .* b .*", script)
+            self.assertFalse(set(re.findall(r"mmcblk\w*", script)) - {"mmcblk0p4"}, path)
+        self.assertEqual(nodes, ["mknod -m 600 /dev/mmcblk0p4 b 179 4"])
+        init = (SCRIPTS.parent / "initramfs" / "init").read_text()
+        self.assertIn("storage() {\n\t[ -e /etc/mount-onboard ] || return 0\n", init)
 
 
 if __name__ == "__main__":

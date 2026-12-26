@@ -3,7 +3,7 @@
 #
 #   scripts/build-all.sh [--install-deps] [STEP...]
 #
-# Steps, in order: musl tests epdc shim busybox cobalt initramfs sums
+# Steps, in order: musl tests epdc shim busybox wifi cobalt initramfs sums
 # WORK_DIR and OUT_DIR default to build/ and out/ in this repository.
 set -euo pipefail
 
@@ -21,7 +21,7 @@ JOBS=$(nproc)
 
 # What the RAM image carries. The whole set is in the cobalt archive; the
 # image stays small because it lives in the reader's memory.
-read -ra image_apps <<<"${INITRAMFS_APPS:-launcher settings terminal todo tictactoe}"
+read -ra image_apps <<<"${INITRAMFS_APPS:-launcher settings terminal todo tictactoe books store}"
 apps=(launcher audiobook terminal todo brief chat gutenbird gallery tictactoe
 	magnet hn rss settings books sidekick store)
 
@@ -36,7 +36,7 @@ install_deps() {
 	[ "$(id -u)" -eq 0 ] || sudo=sudo
 	$sudo apt-get -o Acquire::Retries=3 update
 	$sudo apt-get -o Acquire::Retries=3 install --yes --no-install-recommends \
-		binutils-arm-linux-gnueabihf build-essential bzip2 ca-certificates curl \
+		binutils-arm-linux-gnueabihf bison build-essential bzip2 ca-certificates curl flex \
 		gcc-arm-linux-gnueabihf git libc6-dev-armhf-cross \
 		linux-libc-dev-armhf-cross python3 qemu-user
 }
@@ -136,17 +136,49 @@ step_busybox() {
 	done <"$ROOT/initramfs/busybox.config"
 	# Not a pipe: `yes` always dies of SIGPIPE, and only make's status counts.
 	"${make[@]}" oldconfig < <(yes "" 2>/dev/null) >/dev/null || die "BusyBox oldconfig failed"
-	for sym in LFS STATIC FEATURE_INSTALLER FEATURE_SH_MATH FEATURE_TELNETD_STANDALONE; do
+	for sym in LFS STATIC FEATURE_INSTALLER FEATURE_SH_MATH FEATURE_TELNETD_STANDALONE \
+		FEATURE_MOUNT_FLAGS FEATURE_IP_ADDRESS FEATURE_IP_ROUTE FEATURE_WGET_HTTPS; do
 		grep -qx "CONFIG_$sym=y" "$source/.config" || die "BusyBox CONFIG_$sym=y was not enabled"
 	done
 	"${make[@]}" -j"$JOBS" busybox
 	require_static "$source/busybox"
 	applets=$(qemu-arm -r 3.0.35 "$source/busybox" --list)
 	for applet in sh mount mknod mkdir dirname sed tee ifconfig udhcpd telnetd timeout \
-		sleep chmod sync reboot poweroff nohup cat uname; do
+		sleep chmod sync reboot poweroff nohup cat uname umount killall tr insmod rmmod \
+		lsmod udhcpc ip ping wget nslookup; do
 		grep -qx "$applet" <<<"$applets" || die "BusyBox was built without $applet"
 	done
 	cp "$source/busybox" "$OUT/busybox"
+}
+
+# The driver only speaks nl80211, so wpa_supplicant needs libnl. Its own crypto
+# is enough for WPA2 with a password; WPA3 would take OpenSSL.
+step_wifi() {
+	say "wpa_supplicant $WPA_VERSION with libnl $LIBNL_VERSION"
+	local libnl=$WORK/libnl-$LIBNL_VERSION wpa=$WORK/wpa_supplicant-$WPA_VERSION name
+	download "$libnl.tar.gz" "$LIBNL_SHA256" "${LIBNL_URLS[@]}"
+	download "$wpa.tar.gz" "$WPA_SHA256" "${WPA_URLS[@]}"
+	rm -rf "$libnl" "$wpa"
+	tar -xf "$libnl.tar.gz" -C "$WORK"
+	tar -xf "$wpa.tar.gz" -C "$WORK"
+	(
+		cd "$libnl"
+		./configure --host=arm-linux-gnueabihf --disable-shared --enable-static --disable-cli \
+			CC="$CC" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" CFLAGS="-Os -fno-pie"
+		make -j"$JOBS" lib/libnl-3.la lib/libnl-genl-3.la
+	)
+	cp "$ROOT/initramfs/wpa_supplicant.config" "$wpa/wpa_supplicant/.config"
+	# From the environment, so that its Makefile can still add to them.
+	CFLAGS="-MMD -Os -fno-pie" LDFLAGS="-static -no-pie" LIBNL_INC=$libnl/include \
+		LIBS="-L$libnl/lib/.libs -lnl-genl-3 -lnl-3 -lm" \
+		make -C "$wpa/wpa_supplicant" -j"$JOBS" CC="$CC" wpa_supplicant wpa_cli
+	for name in wpa_supplicant wpa_cli; do
+		"${CROSS}strip" -o "$OUT/$name" "$wpa/wpa_supplicant/$name"
+		require_static "$OUT/$name"
+	done
+	qemu-arm -r 3.0.35 "$OUT/wpa_cli" -v >/dev/null || die "wpa_cli does not run under qemu-arm"
+	qemu-arm -r 3.0.35 "$OUT/wpa_supplicant" -h | grep 'nl80211' >/dev/null ||
+		die "wpa_supplicant was built without nl80211"
 }
 
 fetch_cobalt() {
@@ -213,8 +245,11 @@ step_cobalt-tests() {
 step_initramfs() {
 	say "RAM test initramfs"
 	local list=$WORK/initramfs.list home=/mnt/onboard/.adds/cobalt app
+	local certificates=/etc/ssl/certs/ca-certificates.crt
+	[ -s "$certificates" ] || die "$certificates is missing"
 	{
-		for app in /bin /sbin /dev /proc /sys /tmp /root /etc /system \
+		for app in /bin /sbin /dev /proc /sys /tmp /root /etc /etc/ssl /etc/ssl/certs \
+			/lib /lib/modules /system /var /var/run \
 			/mnt /mnt/onboard /mnt/onboard/.adds $home $home/bin; do
 			echo "dir $app 0755"
 		done
@@ -223,9 +258,14 @@ step_initramfs() {
 		echo "file /init 0755 $ROOT/initramfs/init"
 		echo "file /sbin/poweroff 0755 $ROOT/initramfs/power"
 		echo "file /sbin/reboot 0755 $ROOT/initramfs/power"
+		echo "file /sbin/wifi-event 0755 $ROOT/initramfs/wifi-event"
+		echo "file /sbin/dhcp-event 0755 $ROOT/initramfs/dhcp-event"
+		echo "file $certificates 0644 $certificates"
 		echo "file /etc/passwd 0644 $ROOT/initramfs/passwd"
 		echo "file /bin/busybox 0755 $OUT/busybox"
 		echo "file /bin/epdc_test 0755 $OUT/epdc_test"
+		echo "file /bin/wpa_supplicant 0755 $OUT/wpa_supplicant"
+		echo "file /bin/wpa_cli 0755 $OUT/wpa_cli"
 		echo "slink /bin/sh busybox"
 		echo "slink /system/bin /bin"
 		for app in kobod "${image_apps[@]/#/kobo-}"; do
@@ -241,7 +281,7 @@ step_sums() {
 	say "checksums"
 	(
 		cd "$OUT"
-		sha256sum epdc_test mxcfb_shim.so busybox cobalt-vision5-armv7.tar.gz \
+		sha256sum epdc_test mxcfb_shim.so busybox wpa_supplicant wpa_cli cobalt-vision5-armv7.tar.gz \
 			vision5-ramtest-initramfs.cpio.gz make-ram-image.py mkcpio.py | tee SHA256SUMS
 	)
 }
@@ -250,7 +290,7 @@ if [ "${1:-}" = --install-deps ]; then
 	install_deps
 	shift
 fi
-[ $# -gt 0 ] || set -- musl tests epdc shim busybox cobalt initramfs sums
+[ $# -gt 0 ] || set -- musl tests epdc shim busybox wifi cobalt initramfs sums
 mkdir -p "$WORK" "$OUT"
 for step in "$@"; do
 	declare -F "step_$step" >/dev/null || die "unknown step $step"

@@ -2,4 +2,5 @@
 # Installed as /sbin/poweroff and /sbin/reboot, which Cobalt calls by path.
 # PID 1 is a script with no shutdown handling, so both act at once.
 sync
+[ ! -b /dev/mmcblk0p4 ] || /bin/busybox mount -t vfat -o remount,ro /dev/mmcblk0p4 /mnt/onboard
 exec /bin/busybox "${0##*/}" -f

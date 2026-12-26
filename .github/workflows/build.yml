@@ -43,6 +43,8 @@ jobs:
             out/mkcpio.py
             out/mxcfb_shim.so
             out/vision5-ramtest-initramfs.cpio.gz
+            out/wpa_cli
+            out/wpa_supplicant
 
   # Beside the build rather than before it, so a failing check still leaves
   # the artifacts to look at.
@@ -54,6 +56,6 @@ jobs:
       - name: Check the shell scripts
         run: |
           shellcheck --severity=warning --external-sources --source-path=SCRIPTDIR scripts/build-all.sh
-          shellcheck --severity=warning --shell=dash initramfs/init initramfs/power
+          shellcheck --severity=warning --shell=dash initramfs/{init,power,wifi-event,dhcp-event}
       - name: Run the patched crates' tests
         run: bash scripts/build-all.sh --install-deps musl cobalt-tests

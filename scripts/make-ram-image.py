@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Combine the stock kernel with the test initramfs for `fastboot boot`.
 
-Runs on the owner's computer, because the stock boot image and its adbd are
-Rakuten's and cannot be published. Everything but the ramdisk is copied from
+Runs on the owner's computer, because the stock boot image, its adbd and the
+Wi-Fi module are Rakuten's and cannot be published. Everything but the ramdisk is copied from
 the stock image unchanged. Nothing here talks to a device.
 """
 import argparse
@@ -26,6 +26,13 @@ DOWNLOAD_LIMIT = 0x16000000
 RAM_LIMIT = 128 << 20
 # The reader has 467 MB, and the unpacked files stay in it.
 UNPACKED_LIMIT = 256 << 20
+# What the stock 16.2.0 kernel reports, and so all a module may be built for.
+VERMAGIC = b"vermagic=3.0.35-gd4fd989-dirty "
+# /init mounts the book partition only when this file exists.
+STORAGE_MARKER = "etc/mount-onboard"
+# Android's empty property area: bytes used, serial, magic and version. adbd
+# reads its properties from here and crashes on the first one without it.
+PROPERTIES = struct.pack("<4I", 0, 0, 0x504F5250, 0xFC6ED0AB).ljust(4096, b"\0")
 
 
 def pad(data, size):
@@ -140,6 +147,8 @@ def check_initramfs(ramdisk, source):
         mode, data = files.get(path, (0, b""))
         return stat.S_ISREG(mode) and mode & 0o111 and data
 
+    if "/" + STORAGE_MARKER in files:
+        sys.exit(f"{source} already mounts storage; only --enable-storage may ask for that")
     if not executable("/init"):
         sys.exit(f"{source} has no executable /init")
     first = files["/init"][1].split(b"\n", 1)[0]
@@ -165,17 +174,42 @@ def check_size(size):
             sys.exit(f"the image has {size} bytes, more than the {limit} {reason}")
 
 
-def build(stock, initramfs, adbd=None, allow_unknown_stock=False):
+def check_module(module):
+    # An ELF file for a 32-bit little endian ARM.
+    if module[:6] != b"\x7fELF\x01\x01" or module[18:20] != b"\x28\0" or VERMAGIC not in module:
+        sys.exit("the Wi-Fi module was not built for the stock 16.2.0 kernel")
+
+
+def additions(adbd, wifi_module, storage):
+    """What stays out of the published initramfs, as mkcpio entries."""
+    def directory(path):
+        return path, stat.S_IFDIR | 0o755, b"", (0, 0)
+
+    def file(path, mode, data):
+        return path, stat.S_IFREG | mode, data, (0, 0)
+
+    entries = []
+    if adbd:
+        entries += [file("sbin/adbd", 0o750, adbd), file("dev/__properties__", 0o444, PROPERTIES)]
+    if wifi_module is not None:
+        check_module(wifi_module)
+        entries += [directory("lib"), directory("lib/modules"),
+                    file("lib/modules/8189fs.ko", 0o644, wifi_module)]
+    if storage:
+        entries += [directory("etc"), file(STORAGE_MARKER, 0o644, b"")]
+    return entries
+
+
+def build(stock, initramfs, adbd=None, allow_unknown_stock=False, wifi_module=None, storage=False):
     check_stock(stock, allow_unknown_stock)
     fields, kernel, _ = read_image(stock)
     page = fields[8]
     ramdisk = pathlib.Path(initramfs).read_bytes()
     check_initramfs(ramdisk, initramfs)
-    if adbd:
+    added = additions(adbd, wifi_module, storage)
+    if added:
         # The kernel unpacks archives placed one after the other.
-        ramdisk = pad(ramdisk, 4) + mkcpio.pack(
-            [("sbin/adbd", stat.S_IFREG | 0o750, adbd, (0, 0))]
-        )
+        ramdisk = pad(ramdisk, 4) + mkcpio.pack(added)
     fields[3] = len(ramdisk)
     fields[13] = image_id(kernel, ramdisk)
     image = pad(HEADER.pack(*fields), page) + pad(kernel, page) + pad(ramdisk, page)
@@ -188,6 +222,9 @@ def main():
     parser.add_argument("--stock", required=True, help="stock 16.2.0 boot image")
     parser.add_argument("--initramfs", required=True, help="vision5-ramtest-initramfs.cpio.gz")
     parser.add_argument("--adbd-from", help="boot image whose adbd keeps root; USB then offers adb")
+    parser.add_argument("--wifi-module", help="8189fs.ko of the stock 16.2.0 system")
+    parser.add_argument("--enable-storage", action="store_true",
+                        help="mount the book partition and keep Cobalt's settings on it")
     parser.add_argument("--allow-unknown-stock", action="store_true",
                         help="accept a stock image other than the known 16.2.0 one")
     parser.add_argument("--output", required=True)
@@ -197,10 +234,14 @@ def main():
     adbd = None
     if options.adbd_from:
         adbd = extract(read_image(options.adbd_from)[2], "sbin/adbd")
-    image = build(options.stock, options.initramfs, adbd, options.allow_unknown_stock)
+    module = pathlib.Path(options.wifi_module).read_bytes() if options.wifi_module else None
+    image = build(options.stock, options.initramfs, adbd, options.allow_unknown_stock,
+                  module, options.enable_storage)
     pathlib.Path(options.output).write_bytes(image)
     print(f"stock image: {'the known 16.2.0 image' if known else 'NOT the known 16.2.0 image'}")
     print(f"rescue access: {'adb' if adbd else 'telnet over USB network (192.168.7.2)'}")
+    print(f"Wi-Fi: {'8189fs.ko' if module else 'no module, so off'}")
+    print(f"storage: {'/dev/mmcblk0p4, read and write' if options.enable_storage else 'not mounted'}")
     print(f"{options.output}: {len(image)} bytes, sha256 {hashlib.sha256(image).hexdigest()}")
     print("start it from RAM only: fastboot boot " + options.output)
 

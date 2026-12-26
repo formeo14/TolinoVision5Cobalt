@@ -31,6 +31,8 @@ build:
       - out/mkcpio.py
       - out/mxcfb_shim.so
       - out/vision5-ramtest-initramfs.cpio.gz
+      - out/wpa_cli
+      - out/wpa_supplicant
     expire_in: 4 weeks
 
 checks:

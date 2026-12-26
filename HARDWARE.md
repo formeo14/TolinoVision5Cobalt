@@ -86,10 +86,17 @@ lm3630a at I²C 0-0036, all under `/sys/class/backlight/`.
 
 | Control | `max_brightness` | Read as | Role |
 | --- | --- | --- | --- |
-| `lm3630a_led` | 100 | 15 | both banks; `color` 0..`max_color` 10, read as 0 |
+| `lm3630a_led` | 100 | 15 | warmth in `color`, 0..`max_color` 10, read as 0; `brightness` cannot be written |
 | `lm3630a_leda` | 255 | 140 | bank A |
 | `lm3630a_ledb` | 255 | 0 | bank B |
-| `mxc_msp430_fl.0` | 100 | 15 | second brightness control |
+| `mxc_msp430_fl.0` | 100 | 15 | brightness of both banks |
+
+The kernel registers `lm3630a_led` without any backlight operations, so writing
+its `brightness` or `bl_power` fails with `ENXIO` and `actual_brightness` is
+empty. `mxc_msp430_fl.0` leads to the driver's own percentage function, which
+sets both banks for the current `color`. Writing `color` applies the current
+level again. The driver does not check it: a value over 10 makes it ignore later
+brightness changes. This comes from disassembling the kernel.
 
 **Inferred:** bank A is the warm one, which makes `color` 0 the warmest. The
 mainline device tree puts the warm lamps on bank A, and only bank A was lit
@@ -108,6 +115,8 @@ The path below comes from the stock 16.2.0 update file, and a separate
 | Built for | `3.0.35-gd4fd989-dirty preempt mod_unload modversions ARMv7 p2v8`, the running kernel |
 | SHA-256 | `706ff82f99e6fbe9799a10486cacaa81ecef9487f18a8acaa1a0fbd57589f416` |
 
+The module makes two interfaces, `wlan0` and `p2p0`, and only speaks nl80211.
+
 ## USB gadget and storage
 
 `/sys/class/android_usb/android0`, vendor 1f85: product 6052 is
@@ -115,6 +124,11 @@ The path below comes from the stock 16.2.0 update file, and a separate
 
 eMMC `8GTF4R`, 7.28 GiB: p1 boot, p2 recovery, p4 user storage (VFAT),
 p5 `/system`, p6 `/cache`, p7 `/data`, p8 `/device`, p9 `/misc`, p10 `/share`.
+p4 is 179:4, starts at sector 3286966 and has 11950150 sectors of 512 bytes.
+
+The stock `adbd` needs Android's property area. Without `/dev/__properties__` it
+crashes on the first property it reads, while the kernel still shows the USB
+device, so a computer lists it as `offline`. This comes from disassembling it.
 
 ## Boot image
 

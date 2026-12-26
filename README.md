@@ -4,17 +4,21 @@ Builds [Cobalt](https://github.com/BandarLabs/Cobalt) (commit `0f54a59`) for
 the Tolino Vision 5 (E70K00) with its stock 3.0.35 kernel, and packs it into a
 RAM image that runs without changing the reader.
 
-**Nothing here has run on a reader yet.** The hardware numbers are in
-[HARDWARE.md](HARDWARE.md), with everything unmeasured marked.
+The first image started from RAM on a reader: display, touch, battery, Settings,
+Terminal, Tic-Tac-Toe and Books worked. The front light, `adb`, Wi-Fi and
+storage parts were written after that and **have not run on a reader yet**. The
+hardware numbers are in [HARDWARE.md](HARDWARE.md), with everything unmeasured
+marked.
 
 ## What the build produces
 
 | Artifact | What it is |
 | --- | --- |
-| `vision5-ramtest-initramfs.cpio.gz` | BusyBox, `epdc_test`, Cobalt and a USB rescue shell |
+| `vision5-ramtest-initramfs.cpio.gz` | BusyBox, `epdc_test`, Cobalt, Wi-Fi tools and a USB rescue shell |
 | `cobalt-vision5-armv7.tar.gz` | `kobod`, the launcher and all built-in apps, static ARMv7 |
 | `epdc_test` | static display, touch and key test |
 | `mxcfb_shim.so` | `LD_PRELOAD` library that translates Nickel's display requests |
+| `wpa_supplicant`, `wpa_cli` | static, for WPA2 with a password and open networks |
 | `busybox`, `make-ram-image.py`, `mkcpio.py`, `SHA256SUMS` | for the steps below |
 
 GitHub Actions and GitLab CI both run `scripts/build-all.sh --install-deps`,
@@ -25,12 +29,14 @@ and does not hold back the artifacts.
 ## Trying it from RAM
 
 You need a backup, a charged battery and the stock 16.2.0 boot image. The
-kernel and `adbd` belong to Rakuten, so they are added on your own computer:
+kernel, `adbd` and the Wi-Fi module belong to Rakuten, so they are added on your
+own computer:
 
 ```sh
 python3 make-ram-image.py --stock stock-boot.img \
     --initramfs vision5-ramtest-initramfs.cpio.gz \
-    --adbd-from rooted-boot.img --output vision5-ramtest.img
+    --adbd-from rooted-boot.img --wifi-module 8189fs.ko \
+    --output vision5-ramtest.img
 fastboot boot vision5-ramtest.img
 ```
 
@@ -39,16 +45,41 @@ fastboot boot vision5-ramtest.img
 - `make-ram-image.py` refuses any stock image but the known 16.2.0 one unless
   you pass `--allow-unknown-stock`. It also refuses a damaged initramfs, one
   with a block device in it and images over 128 MiB.
+- `--wifi-module` takes `/system/wifi/8189fs.ko` from the stock 16.2.0 system.
+  Without it there is no Wi-Fi. Never publish an image that contains it.
 - `--adbd-from` takes a boot image whose `adbd` keeps root. Without it the
   reader appears as a USB network adapter and offers `telnet 192.168.7.2`.
   That shell has no password, but it only listens on the USB cable.
   With `adbd`, Windows may ask for the ADB driver again, because the empty
   storage drive of the stock system is gone.
-- The image creates no device node for the internal storage or raw memory and
-  mounts no storage. The rescue shell is root, so it could still do both.
+- By default the image creates no device node for the internal storage or raw
+  memory and mounts no storage, so settings and Wi-Fi passwords are gone after a
+  restart. The rescue shell is root, so it could still do both.
 - It restarts into the stock system after 60 minutes. `touch /tmp/stay` in the
   shell cancels that. A frozen kernel cannot restart itself, and whether
   holding the power button then helps is **not measured**.
+
+### Keeping settings and books
+
+`--enable-storage` is off unless you pass it. The image then mounts the book
+partition `/dev/mmcblk0p4` at `/mnt/onboard`, read and write. That is the drive
+a computer shows over USB, so back up your books first.
+
+- It is the only partition that gets a device node. The boot, recovery, system
+  and data partitions stay out of reach of everything the image starts.
+- It is only mounted when its number, start and size are the ones in
+  [HARDWARE.md](HARDWARE.md). Otherwise Cobalt runs from RAM as before.
+- Cobalt saves in `.adds/cobalt` on it. The programs still come from the image.
+  To go back, delete that folder.
+- Wi-Fi passwords are saved there as **plain text** in `wpa_supplicant.conf`.
+
+### Wi-Fi
+
+Networks are chosen in Cobalt's settings. WPA3 is not supported, because it
+needs OpenSSL. BusyBox `wget` does not check certificates; Cobalt itself does.
+Logs are in `/tmp/wifi.log`.
+
+### What to look at
 
 It first runs `epdc_test --display`: a black frame, a large square top left, a
 small one top right, a bar at the bottom and 16 greys. If that works, Cobalt
@@ -71,12 +102,15 @@ epdc_test --events 30    # press each page button, tap each corner
 - the 64-byte display update and RGB565 drawing.
 - a sandbox that works on Linux 3.0.35: no `no_new_privs`, no
   `PTRACE_O_EXITKILL` and no `getrandom`.
-- page buttons 191 and 192, and warmth through the `lm3630a_led` control.
+- page buttons 191 and 192, brightness through `mxc_msp430_fl.0` and warmth
+  through `lm3630a_led/color`.
+- a single radio where the Wi-Fi driver shows two interfaces.
 - `COBALT_STANDALONE=1` for running without Nickel. Without it, Cobalt takes
-  over from Nickel and hands back exactly as before.
+  over from Nickel and hands back exactly as before. Cobalt does not update
+  itself in this mode, because its releases are built for the Kobo software.
 
 The profile stays "provisional" in Cobalt's terms, so it asks before it runs.
-Wi-Fi and standby are not set up in the RAM image.
+Standby is not set up in the RAM image.
 
 ## The shim
 
@@ -92,5 +126,5 @@ It turns the 68-byte update into the 64-byte one and the 32-bit wait into the
 ## Licence
 
 The patch is a change to Cobalt, so everything here is under Cobalt's licence,
-the [GNU AGPL v3](LICENSE). BusyBox (GPL v2) and musl (MIT) are built from the
-unmodified sources in `versions.env`.
+the [GNU AGPL v3](LICENSE). BusyBox (GPL v2), musl (MIT), wpa_supplicant (BSD)
+and libnl (LGPL v2.1) are built from the unmodified sources in `versions.env`.

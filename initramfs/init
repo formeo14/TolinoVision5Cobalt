@@ -1,8 +1,9 @@
 #!/bin/busybox sh
-# PID 1 of the Vision 5 RAM test. It mounts virtual filesystems only, makes
-# nodes for the few character devices listed in make_nodes and never opens
-# /dev/watchdog, whose timer cannot be stopped again. Neither the eMMC nor the
-# raw memory has a device node here at all.
+# PID 1 of the Vision 5 RAM test. It makes nodes for the few character devices
+# listed in make_nodes and never opens /dev/watchdog, whose timer cannot be
+# stopped again. Neither the eMMC nor the raw memory has a device node here.
+# Only make-ram-image.py --enable-storage changes that, and only for the book
+# partition: see storage.
 
 # proc first: the installer finds its own path through /proc/self/exe.
 /bin/busybox mount -t proc proc /proc
@@ -24,7 +25,7 @@ log() {
 	/bin/busybox sleep $((MINUTES * 60))
 	[ -e /tmp/stay ] && exit
 	log "$MINUTES minutes are up, restarting"
-	/bin/busybox reboot -f &
+	/sbin/reboot &
 	# Still here: a driver is stuck, so restart without asking the drivers.
 	/bin/busybox sleep 20
 	echo b >/proc/sysrq-trigger
@@ -55,7 +56,8 @@ usb() {
 	echo "$1" >$gadget/idProduct
 	echo "$2" >$gadget/functions
 	echo "$3" >$gadget/bDeviceClass
-	echo vision5-ramtest >$gadget/iSerial
+	# The kernel would keep a newline as part of the serial number.
+	printf vision5-ramtest >$gadget/iSerial
 	echo 1 >$gadget/enable
 }
 
@@ -64,7 +66,13 @@ rescue() {
 		# The stock IDs without the stock storage half. Windows sees a new
 		# device in that and may ask for the driver again.
 		usb 6052 adb 0
-		/sbin/adbd >>/tmp/adbd.log 2>&1 &
+		(
+			while :; do
+				/sbin/adbd >>/tmp/adbd.log 2>&1
+				log "adbd: exit $?, starting it again"
+				sleep 10
+			done
+		) &
 		log "rescue shell: adb"
 		return
 	fi
@@ -89,6 +97,76 @@ rescue() {
 	log "rescue shell: FAILED, no USB network interface appeared"
 }
 
+# Mounts the book partition, and nothing else on the eMMC. The programs still
+# come from this image; only what Cobalt saves ends up on the partition.
+storage() {
+	[ -e /etc/mount-onboard ] || return 0
+	partition=/sys/class/block/mmcblk0p4
+	tries=0
+	while [ ! -e $partition/dev ] && [ $tries -lt 10 ]; do
+		sleep 1
+		tries=$((tries + 1))
+	done
+	found=$(cat $partition/dev $partition/start $partition/size 2>/dev/null | tr '\n' ' ')
+	if [ "$found" != "179:4 3286966 11950150 " ]; then
+		log "storage: not mounted, mmcblk0p4 is not the known one: $found"
+		return 1
+	fi
+	mkdir -p /cobalt
+	if ! mount -o bind $COBALT /cobalt; then
+		log "storage: not mounted, the bind mount failed"
+		return 1
+	fi
+	mknod -m 600 /dev/mmcblk0p4 b 179 4
+	if ! mount -t vfat -o noatime,utf8,shortname=mixed /dev/mmcblk0p4 /mnt/onboard; then
+		log "storage: mmcblk0p4 could not be mounted"
+		return 1
+	fi
+	if ! mkdir -p $COBALT || ! mount -o bind /cobalt $COBALT; then
+		umount /mnt/onboard
+		log "storage: no place for Cobalt on mmcblk0p4"
+		return 1
+	fi
+	log "storage: mmcblk0p4 is /mnt/onboard"
+}
+
+# Cobalt's settings join and leave networks through wpa_cli. The address comes
+# from wifi-event, which wpa_cli starts on every change.
+wifi() {
+	[ -e /lib/modules/8189fs.ko ] || return 0
+	if ! insmod /lib/modules/8189fs.ko ifname=wlan0 if2name=p2p0; then
+		log "wifi: the module did not load"
+		return 1
+	fi
+	tries=0
+	while [ ! -e /sys/class/net/wlan0 ]; do
+		if [ $tries -ge 15 ]; then
+			log "wifi: no wlan0 after $tries seconds"
+			return 1
+		fi
+		sleep 1
+		tries=$((tries + 1))
+	done
+	ifconfig wlan0 up
+	networks=${COBALT%/bin}/wpa_supplicant.conf
+	if [ ! -s "$networks" ]; then
+		{
+			echo "ctrl_interface=/var/run/wpa_supplicant"
+			echo "update_config=1"
+		} >"$networks"
+	fi
+	if ! wpa_supplicant -B -i wlan0 -D nl80211 -c "$networks" >>/tmp/wifi.log 2>&1; then
+		log "wifi: wpa_supplicant did not start, see /tmp/wifi.log"
+		return 1
+	fi
+	wpa_cli -B -i wlan0 -a /sbin/wifi-event >>/tmp/wifi.log 2>&1
+	# The connection may have been faster than wpa_cli.
+	if wpa_cli -i wlan0 status | grep -qx wpa_state=COMPLETED; then
+		/sbin/wifi-event wlan0 CONNECTED
+	fi
+	log "wifi: wlan0 is ready"
+}
+
 mount -t sysfs sysfs /sys
 make_nodes
 mkdir -p /dev/pts
@@ -101,6 +179,8 @@ echo ramtest >/sys/power/wake_lock
 log "kernel $(uname -r)"
 log "restarting in $MINUTES minutes unless /tmp/stay exists"
 rescue
+storage
+wifi &
 
 epdc_test --info >/tmp/info.txt 2>&1
 log "epdc_test --info: exit $?, see /tmp/info.txt"

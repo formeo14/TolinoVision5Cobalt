@@ -3,6 +3,7 @@
 export PATH=/sbin:/bin
 COBALT=/mnt/onboard/.adds/cobalt
 TOUCH=/sys/bus/i2c/devices/1-0024/power/wakeup
+USB=/sys/class/android_usb/android0/enable
 module=/lib/modules/8189fs.ko
 if [ -f /etc/permanent-boot ] && [ ! -L /etc/permanent-boot ]; then
 	module=$COBALT/8189fs.ko
@@ -33,7 +34,8 @@ retry() {
 # from wifi-event, which wpa_cli starts on every change.
 wifi() {
 	wifi_wanted || return 1
-	if [ ! -d /sys/module/8189fs ] && ! insmod "$module" ifname=wlan0 if2name=p2p0; then
+	if [ ! -d /sys/module/8189fs ] && ! insmod "$module" ifname=wlan0 if2name=p2p0 \
+		rtw_power_mgnt=1 rtw_ips_mode=1 rtw_smart_ps=2; then
 		log "wifi: $module did not load"
 		return 1
 	fi
@@ -130,16 +132,55 @@ stop_wifi() {
 	rmmod 8189fs || log "wifi: could not unload 8189fs"
 }
 
+stop_usb() {
+	[ -r "$USB" ] && [ "$(cat "$USB")" = 1 ] || return 0
+	: >/tmp/restore-usb
+	# adb_release can remove the whole configuration, including MTP's
+	# request buffers. Close MTP first and let it clean up partial uploads.
+	for service in mtp_daemon adbd; do
+		killall "$service" 2>/dev/null
+		tries=0
+		while pidof "$service" >/dev/null; do
+			if [ "$tries" -ge 10 ]; then
+				log "still running: $service, cancelling sleep"
+				return 1
+			fi
+			usleep 50000
+			tries=$((tries + 1))
+		done
+	done
+	if [ "$(cat "$USB")" = 1 ]; then
+		echo 0 >"$USB" || return 1
+	fi
+	[ "$(cat "$USB")" = 0 ]
+}
+
+sleep_status() {
+	# Stock 3.0.35 numbers PM attempts. Compare before/after to avoid
+	# mistaking a previous suspend for this one. Only ret = 0 succeeded.
+	[ -r /proc/wakelocks ] || return 0
+	log "$1: last suspend messages"
+	dmesg -s 131072 | grep -E 'suspend: (finish |exit suspend, ret = )' | tail -n 2 >>/tmp/ramtest.log
+	while read -r name _ _ _ active _; do
+		case $active in
+			''|0|active_since) continue ;;
+		esac
+		log "$1: $name active for $active ns"
+	done </proc/wakelocks
+}
+
 request_sleep() {
 	[ ! -e /tmp/stopping ] || return 1
 	: >/tmp/sleeping
 	stop_wifi >>/tmp/wifi.log 2>&1 || return 1
+	stop_usb || return 1
 	sync || return 1
 	if [ -r "$TOUCH" ] && [ "$(cat "$TOUCH")" = enabled ]; then
 		: >/tmp/restore-touch-wake
 		echo disabled 2>/dev/null >"$TOUCH" || log "could not disable touch wake"
 	fi
 	[ ! -e /tmp/stopping ] || return 1
+	sleep_status before
 	# A key/cover event queued during sync must reach kobod before the
 	# freezer can run. This extra lock expires automatically (nanoseconds).
 	echo 'vision5-transition 1000000000' >/sys/power/wake_lock || return 1
@@ -156,6 +197,15 @@ wake() {
 	result=0
 	echo ramtest >/sys/power/wake_lock || { log "could not acquire ramtest"; result=1; }
 	echo on >/sys/power/state || { log "could not request late resume"; result=1; }
+	[ ! -e /tmp/sleeping ] || sleep_status wake
+	if [ -e /tmp/restore-usb ] && [ ! -e /tmp/stopping ]; then
+		if [ "$(cat "$USB")" = 1 ] || echo 1 >"$USB"; then
+			rm -f /tmp/restore-usb
+		else
+			log "could not restore USB"
+			result=1
+		fi
+	fi
 	if [ -e /tmp/restore-touch-wake ]; then
 		echo enabled >"$TOUCH" && rm -f /tmp/restore-touch-wake
 	fi

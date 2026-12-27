@@ -71,7 +71,7 @@ class ImageTest(unittest.TestCase):
     def assert_initramfs_refused(self, reason, data):
         self.assert_refused(reason, self.stock, self.write("bad.cpio.gz", data))
 
-    def test_only_the_ramdisk_and_its_header_fields_change(self):
+    def test_unknown_kernel_stays_unchanged(self):
         image = self.write("out.img", self.build(self.stock, self.initramfs))
         fields, kernel, ramdisk = ram.read_image(image)
         before = ram.read_image(self.stock)[0]
@@ -144,6 +144,45 @@ class ImageTest(unittest.TestCase):
         digest = hashlib.sha256(self.stock.read_bytes()).hexdigest()
         with mock.patch.object(ram, "STOCK_16_2_0", digest):
             self.assertTrue(ram.build(self.stock, self.initramfs))
+            managed = self.write("managed.cpio.gz", mkcpio.pack([
+                regular("init", b"test"), ("sbin", stat.S_IFDIR | 0o755, b"", (0, 0)),
+                regular("sbin/sleep-control", b"helper")]))
+            patched = b"patched".ljust(len(KERNEL), b"\0")
+            with mock.patch.object(ram, "fix_gadget_lock", return_value=patched) as fix:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    out = self.write("out.img", ram.build(self.stock, managed))
+                fix.assert_called_once_with(KERNEL)
+                self.assertEqual(ram.read_image(out)[1], patched)
+
+    def test_gadget_fix_preserves_zimage_layout_and_only_changes_resume(self):
+        start = 0x2E1DB0
+        code = bytes.fromhex("10402de90040a0e10c009fe576f4f6eb0400a0e11040bde8adebffea98ec7ec0")
+        image = bytes(start) + code + b"tail"
+        prefix, suffix = bytes(0x4874), b"relocations"
+        kernel = prefix + gzip.compress(image, compresslevel=1) + suffix
+        with self.assertRaisesRegex(SystemExit, "unexpected decompressed"):
+            ram.fix_gadget_lock(kernel)
+        with mock.patch.object(ram, "IMAGE_16_2_0", hashlib.sha256(image).hexdigest()):
+            fixed = ram.fix_gadget_lock(kernel)
+        self.assertEqual(len(fixed), len(kernel))
+        self.assertTrue(fixed.startswith(prefix) and fixed.endswith(suffix))
+        patched = gzip.decompress(fixed[len(prefix):-len(suffix)])
+        self.assertEqual(patched[:start], image[:start])
+        self.assertEqual(patched[start+24:], image[start+24:])
+        push, timeout, load, call, nop, pop = struct.unpack_from("<6I", patched, start)
+        self.assertEqual((push, timeout, load, nop, pop),
+                         (0xE92D4001, 0xE3A01032, 0xE59F000C, 0xE1A00000, 0xE8BD4001))
+        self.assertEqual(call >> 24, 0xEB)
+        self.assertEqual(start + 12 + 8 + 4 * ((call & 0xFFFFFF) - 0x1000000), 0x9EF94)
+
+    def test_fixed_size_gzip_handles_every_padding_remainder(self):
+        stream = gzip.compress(KERNEL, compresslevel=9, mtime=0)
+        for n in range(30, 35):
+            result = ram.fit_gzip(KERNEL, len(stream) + n)
+            self.assertEqual(len(result), len(stream) + n)
+            self.assertEqual(gzip.decompress(result), KERNEL)
+        with self.assertRaisesRegex(SystemExit, "cannot fit"):
+            ram.fit_gzip(KERNEL, len(stream) - 1)
 
     def test_the_command_writes_nothing_when_it_refuses(self):
         output = self.path / "out.img"
@@ -285,20 +324,28 @@ class SleepControlTest(unittest.TestCase):
         self.touch.parent.mkdir(parents=True)
         self.touch.write_bytes(b"enabled\n")
         self.power = self.root / "sys/power"
+        self.enable = self.root / "sys/class/android_usb/android0/enable"
+        self.enable.parent.mkdir(parents=True)
         # Run the real state machine against a private tree. No system
         # commands on PATH, only the file utilities and stubs below.
         helper = (SCRIPTS.parent / "initramfs/sleep-control").read_text()
+        init = (SCRIPTS.parent / "initramfs/init").read_text()
+        power = init[init.index("reading_power() {"):init.index("start_cobalt() {")]
+        helper = power + helper.replace("case $1 in", "case $1 in\nreading) reading_power ;;")
         helper = helper.replace("export PATH=/sbin:/bin", "PATH=./no-commands")
-        helper = re.sub(r"(?<![a-z])/(sys|etc|mnt|tmp|lib|sbin)/", r"./\1/", helper)
+        helper = re.sub(r"(?<![a-z])/(sys|etc|mnt|tmp|lib|sbin|proc)/", r"./\1/", helper)
         stubs = """
 mkdir() { command -p mkdir "$@"; }
 rmdir() { command -p rmdir "$@"; }
 rm() { command -p rm "$@"; }
 cat() { command -p cat "$@"; }
 grep() { command -p grep "$@"; }
+tail() { command -p tail "$@"; }
+dmesg() { cat dmesg; }
+usleep() { :; }
 record() { echo "$*" >>calls; }
 timeout() { shift 3; if [ "$1" = cat ]; then record "$@"; fi; "$@"; }
-pidof() { return 1; }
+pidof() { [ -e "busy-$1" ]; }
 killall() { record killall "$@"; }
 sync() { record sync; }
 insmod() { record insmod "$@"; mkdir sys/module/8189fs; }
@@ -337,11 +384,77 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
                 self.assertEqual((self.power / "state").read_text(), "on\n")
                 self.assertEqual(self.touch.read_text(), "enabled\n")
                 log = calls.read_text()
-                self.assertIn(f"insmod ./{module} ifname=wlan0 if2name=p2p0", log)
+                self.assertIn(f"insmod ./{module} ifname=wlan0 if2name=p2p0 "
+                              "rtw_power_mgnt=1 rtw_ips_mode=1 rtw_smart_ps=2", log)
                 self.assertIn("ip link set wlan1 name p2p0", log)
                 self.assertEqual(log.count("wpa_supplicant -B"), 1)
                 self.assertIn("wpa_cli -B -i wlan0 -a ./sbin/wifi-event", log)
                 self.assertFalse((self.root / "tmp/wifi-starting").exists())
+
+    def test_reading_power_checks_governor_and_sensor_identity(self):
+        cpu = self.root / "sys/devices/system/cpu"
+        policy = cpu / "cpu0/cpufreq"
+        tuning = cpu / "cpufreq/ondemand"
+        sensor = self.root / "sys/class/input/event2/device"
+        for directory in (policy, tuning, sensor):
+            directory.mkdir(parents=True)
+        governor = policy / "scaling_governor"
+        available = policy / "scaling_available_governors"
+        governor.write_bytes(b"interactive\n")
+        available.write_bytes(b"interactive performance\n")
+        (sensor / "name").write_bytes(b"other\n")
+        (sensor / "enable").write_bytes(b"1\n")
+        self.control("reading")
+        self.assertEqual(governor.read_text(), "interactive\n")
+        self.assertEqual((sensor / "enable").read_text(), "1\n")
+        available.write_bytes(b"conservative ondemand interactive\n")
+        (sensor / "name").write_bytes(b"kionix_accel\n")
+        self.control("reading")
+        self.assertEqual(governor.read_text(), "ondemand\n")
+        self.assertEqual((tuning / "sampling_rate").read_text(), "30000\n")
+        self.assertEqual((tuning / "up_threshold").read_text(), "80\n")
+        self.assertEqual((sensor / "enable").read_text(), "0\n")
+
+    def test_usb_stops_before_sync_and_restores_on_wake(self):
+        self.enable.write_bytes(b"1\n")
+        self.control("sleep")
+        self.assertEqual(self.enable.read_text(), "0\n")
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         ["killall mtp_daemon", "killall adbd", "sync"])
+        self.control("wake")
+        self.assertEqual(self.enable.read_text(), "1\n")
+        self.assertFalse((self.root / "tmp/restore-usb").exists())
+        self.enable.write_bytes(b"0\n")
+        self.control("sleep")
+        self.control("wake")
+        self.assertEqual(self.enable.read_text(), "0\n")
+
+    def test_busy_mtp_cancels_sleep_before_adb_unbind(self):
+        self.enable.write_bytes(b"1\n")
+        (self.root / "busy-mtp_daemon").touch()
+        self.control("sleep", expected=1)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["killall mtp_daemon"])
+        self.assertEqual(self.enable.read_text(), "1\n")
+        self.assertFalse((self.power / "wake_unlock").exists())
+        self.assertFalse((self.root / "tmp/sleeping").exists())
+
+    def test_wake_log_distinguishes_attempts_and_active_locks(self):
+        (self.root / "proc").mkdir()
+        (self.root / "proc/wakelocks").write_bytes(
+            b'name count expire_count wake_count active_since total_time\n'
+            b'"gadget" 3 2 0 14000000000000 14000000000001\n"other" 1 1 0 0 2\n')
+        dmesg = self.root / "dmesg"
+        dmesg.write_bytes(b"suspend: finish 4 suspend after:0.020 seconds...\n")
+        self.control("sleep")
+        dmesg.write_bytes(b"suspend: finish 5 suspend after:3600.123 seconds...\n"
+                          b"suspend: exit suspend, ret = 0 (UTC)\n")
+        self.control("wake")
+        log = (self.root / "tmp/ramtest.log").read_text()
+        self.assertIn("finish 4 suspend", log)
+        self.assertIn("finish 5 suspend after:3600.123", log)
+        self.assertIn("ret = 0", log)
+        self.assertIn('wake: "gadget" active for 14000000000000 ns', log)
+        self.assertNotIn('"other"', log)
 
     def test_sleep_preserves_disabled_touch_and_uses_fb_handshake(self):
         self.touch.write_bytes(b"disabled")
@@ -355,13 +468,14 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
             "cat ./sys/power/wait_for_fb_wake"])
 
     def test_failed_unlock_rolls_back_without_a_radio(self):
+        self.enable.write_bytes(b"1\n")
         (self.power / "wake_unlock").mkdir()
         self.control("sleep", expected=1)
         self.assertEqual((self.power / "state").read_text(), "on\n")
         self.assertEqual((self.power / "wake_lock").read_text(), "ramtest\n")
         self.assertEqual(self.touch.read_text(), "enabled\n")
         self.assertFalse((self.root / "tmp/sleeping").exists())
-        self.assertEqual((self.root / "calls").read_text(), "sync\n")
+        self.assertEqual(self.enable.read_text(), "1\n")
 
 
 class ScriptTest(unittest.TestCase):

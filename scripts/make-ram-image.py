@@ -2,10 +2,11 @@
 """Combine the stock kernel with a RAM test or permanent boot initramfs.
 
 Runs on the owner's computer, because the stock boot image, its adbd and the
-Wi-Fi module are Rakuten's and cannot be published. Everything but the ramdisk is copied from
-the stock image unchanged. Nothing here talks to a device.
+Wi-Fi module are Rakuten's and cannot be published. Bound the USB resume lock
+only on the verified 16.2.0 kernel. Nothing here talks to a device.
 """
 import argparse
+import gzip
 import hashlib
 import pathlib
 import posixpath
@@ -18,6 +19,7 @@ import mkcpio
 
 HEADER = struct.Struct("<8s10I16s512s32s1024s")
 STOCK_16_2_0 = "980bd508c7c3171d91b3f77d5f8706f0ff86651fa4d04721a57537c78a4eef1f"
+IMAGE_16_2_0 = "810f4ba29bd2b7fa133f6a1c933ce54244d4d778d48f1d2565c3c912767d5191"
 # Kernel, ramdisk and tag addresses of the ntx_6sl boot images.
 ADDRESSES = (0x80808000, 0x81800000, 0x80800100)
 # U-Boot's own `downloadsize`. It downloads to 0x8a000000 and copies the ramdisk
@@ -126,7 +128,7 @@ def extract(ramdisk, wanted):
 
 
 def check_initramfs(ramdisk, source):
-    """Without a working /init the kernel would go on to mount the eMMC."""
+    """Require a working /init and report whether this image manages sleep."""
     files = {}
     dirs = {"/"}
     for name, mode, data in unpack(ramdisk, source):
@@ -164,6 +166,7 @@ def check_initramfs(ramdisk, source):
         interpreter = (first[2:].split() or [b""])[0].decode(errors="replace")
         if not interpreter.startswith("/") or ".." in interpreter.split("/") or not executable(interpreter):
             sys.exit(f"{source} has no executable {interpreter} to run /init")
+    return bool(executable("/sbin/sleep-control"))
 
 
 def check_stock(path, allow_unknown):
@@ -171,6 +174,44 @@ def check_stock(path, allow_unknown):
     if not known and not allow_unknown:
         sys.exit(f"{path} is not the known 16.2.0 image; --allow-unknown-stock uses it anyway")
     return known
+
+
+def fit_gzip(data, size):
+    """Keep the zImage inflater, its pointers and the final ISIZE in place."""
+    stream = gzip.compress(data, compresslevel=9, mtime=0)
+    # Insert empty non-final DEFLATE blocks after the fixed gzip header.
+    # A stored block takes five bytes. A fixed-Huffman end marker followed
+    # by a stored block takes six, including alignment to the next byte.
+    blocks, longer = divmod(size - len(stream), 5)
+    if blocks < longer or stream[3]:
+        sys.exit("cannot fit the USB sleep fix into the stock zImage")
+    padding = b"\x02\0\0\0\xff\xff" * longer + b"\0\0\0\xff\xff" * (blocks - longer)
+    result = stream[:10] + padding + stream[10:]
+    if len(result) != size or gzip.decompress(result) != data:
+        sys.exit("USB sleep fix failed verification")
+    return result
+
+
+def fix_gadget_lock(kernel):
+    # android_disconnect never releases android_resume's permanent lock.
+    # Use android_suspend's 50-jiffy timeout on resume too. While awake,
+    # /init already holds ramtest for the entire session.
+    start = 0x4874
+    member = zlib.decompressobj(31)
+    image = bytearray(member.decompress(kernel[start:]))
+    if not member.eof or hashlib.sha256(image).hexdigest() != IMAGE_16_2_0:
+        sys.exit("unexpected decompressed 16.2.0 kernel")
+    # ARM android_resume. Preserve the gadget argument on the stack in
+    # place of r4. Keep the literal and tail branch to composite_resume.
+    struct.pack_into("<6I", image, 0x2E1DB0,
+                     0xE92D4001,  # push {r0, lr}
+                     0xE3A01032,  # mov r1, #50
+                     0xE59F000C,  # ldr r0, [pc, #12]  (gadget lock)
+                     0xEBF6F474,  # bl wake_lock_timeout at 0x9ef94
+                     0xE1A00000,  # nop
+                     0xE8BD4001)  # pop {r0, lr}
+    size = len(kernel) - start - len(member.unused_data)
+    return kernel[:start] + fit_gzip(image, size) + member.unused_data
 
 
 def check_size(size):
@@ -215,11 +256,14 @@ def build(stock, initramfs, adbd=None, allow_unknown_stock=False, wifi_module=No
         sys.exit("--permanent requires --adbd-from for USB rescue")
     if permanent and wifi_module is not None:
         sys.exit("with --permanent put 8189fs.ko beside the payload instead of using --wifi-module")
-    check_stock(stock, allow_unknown_stock)
+    known = check_stock(stock, allow_unknown_stock)
     fields, kernel, _ = read_image(stock)
     page = fields[8]
     ramdisk = pathlib.Path(initramfs).read_bytes()
-    check_initramfs(ramdisk, initramfs)
+    manages_sleep = check_initramfs(ramdisk, initramfs)
+    if known and manages_sleep:
+        kernel = fix_gadget_lock(kernel)
+        print("USB resume lock: limited to 500 ms")
     added = additions(adbd, wifi_module, storage, permanent)
     if added:
         # The kernel unpacks archives placed one after the other.

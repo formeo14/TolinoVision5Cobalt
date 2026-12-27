@@ -106,8 +106,39 @@ CONFIG_USER_WAKELOCK, CONFIG_EARLYSUSPEND and CONFIG_FB_EARLYSUSPEND.
   can emit either cover key or EV_SW/SW_LID, depending on board settings.
   The Ricoh PMIC/RTC wake source stays enabled.
 
+The Android composite gadget initializes the `gadget` lock at 0x01bd20.
+`android_resume` calls `wake_lock` at 0x2e1dbc. Only `android_suspend`
+(0x2e1dd0) turns that into a timeout of 50 ticks at 100 Hz. There is no
+matching `wake_unlock`. On loss of VBUS, `try_wake_up_udc` dispatches
+disconnect at 0x2db938 and can return before `fsl_udc_irq` handles bus
+suspend at 0x2dbb3c. Neither `android_disconnect` (0x2ddcbc) nor the
+enable attribute (0x2e8a04) releases the lock. The user wake lock table
+is separate. This explains how unplugging can leave a permanent lock.
+The observed 14,006 seconds of blocked sleep do not identify the IRQ order.
+
+The local image builder checks the stock and decompressed image hashes,
+then changes `android_resume` to use the same 500 ms timeout. The awake
+`ramtest` lock covers longer transfers. Before requesting sleep the helper
+stops MTP first because `adb_release` can remove the whole configuration.
+`mtp_read` waits interruptibly at 0x2df864 while offline. The daemon uses
+the supported 16 KiB request size and waits a second after failed sessions.
+The suspend notifier at 0x282938 reports an attempt number and elapsed
+time. The suspend worker separately logs the return value from `pm_suspend`.
+
 These paths establish driver behavior in the binary. Actual wake events,
 panel quality, touch recovery and standby drain require hardware tests.
+
+## Reading power
+
+The interactive governor initializes a 20 ms timer, 85% high-speed threshold
+and 80 ms minimum sample time at 0x01d730. Its high speed defaults to the
+policy maximum. One 996 MHz reading during USB activity cannot establish
+idle residency. Init selects ondemand with a 30 ms sample request and an
+80% threshold, keeping both 396 and 996 MHz. Compare deltas in
+`/sys/devices/system/cpu/cpu0/cpufreq/stats/time_in_state` over a reading
+session to measure the split. The KX122 probe leaves the XYZ stream flag
+clear and enables orientation interrupts. Init checks the input name and
+only disables streaming if the flag is set.
 
 ## Boot status LED
 
@@ -162,6 +193,12 @@ Its cleanup unregisters the SDIO and Android platform drivers. The platform
 remove callback calls wifi_set_power(0, 0). The stock board callback routes
 this to ntx_wifi_power_ctrl, which can disable the card when the shared
 power rail is free.
+
+The stock module's integer defaults for `rtw_power_mgnt`, `rtw_ips_mode`,
+`rtw_smart_ps` and `rtw_low_power` are 2, 1, 2 and 0. The firmware command
+builder at .text+0x959c0 accepts both power modes 1 and 2. The helper uses
+mode 1 with IPS 1 and smart PS 2. Mode 1 is a different beacon policy.
+An improvement over mode 2 has not been measured.
 
 ## USB gadget and storage
 

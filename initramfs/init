@@ -83,6 +83,19 @@ usb() {
 	echo 1 >$gadget/enable
 }
 
+# sleep-control closes the endpoints before unbinding them. Don't reopen
+# either one until the configuration is back, even after a failed sleep.
+usb_service() {
+	while [ ! -e /tmp/stopping ]; do
+		if [ -e /tmp/sleeping ]; then
+			usleep 100000
+			continue
+		fi
+		"$@"
+		[ -e /tmp/sleeping ] || sleep 2
+	done
+}
+
 start_mtp() {
 	# Keep the early rescue connection until the storage setup succeeds.
 	[ -x /sbin/adbd ] && [ -c /dev/android_adb ] && [ -c /dev/mtp_usb ] &&
@@ -93,12 +106,7 @@ start_mtp() {
 		usb 6052 adb 0
 		return 0
 	fi
-	(
-		while [ ! -e /tmp/stopping ]; do
-			/bin/mtp_daemon /dev/mtp_usb /mnt/onboard >>/tmp/mtp.log 2>&1
-			sleep 2
-		done
-	) &
+	usb_service /bin/mtp_daemon /dev/mtp_usb /mnt/onboard >>/tmp/mtp.log 2>&1 &
 	log "USB: MTP and adb"
 }
 
@@ -108,13 +116,7 @@ rescue() {
 		# The stock IDs without the stock storage half. Windows sees a new
 		# device in that and may ask for the driver again.
 		usb 6052 adb 0
-		(
-			while [ ! -e /tmp/stopping ]; do
-				/sbin/adbd >>/tmp/adbd.log 2>&1
-				log "adbd: exit $?, starting it again"
-				sleep 10
-			done
-		) &
+		usb_service /sbin/adbd >>/tmp/adbd.log 2>&1 &
 		log "rescue shell: adb"
 		return
 	fi
@@ -254,7 +256,29 @@ stop_boot_led() {
 	fi
 }
 
+reading_power() {
+	# Two operating points, 396 and 996 MHz. Let a busy page turn jump
+	# straight to the top and sample again after 30 ms to drop back.
+	cpu=/sys/devices/system/cpu
+	policy=$cpu/cpu0/cpufreq
+	if [ -w "$policy/scaling_governor" ] && grep -qw ondemand "$policy/scaling_available_governors"; then
+		if echo ondemand >"$policy/scaling_governor"; then
+			echo 30000 >"$cpu/cpufreq/ondemand/sampling_rate" || log "using default CPU sample interval"
+			echo 80 >"$cpu/cpufreq/ondemand/up_threshold" || log "using default CPU load threshold"
+		else
+			log "CPU governor unchanged"
+		fi
+	fi
+	# Cobalt uses orientation events, never the continuous XYZ stream.
+	sensor=/sys/class/input/event2/device
+	if [ -r "$sensor/name" ] && [ "$(cat "$sensor/name")" = kionix_accel ] &&
+		[ -r "$sensor/enable" ] && [ "$(cat "$sensor/enable")" = 1 ]; then
+		echo 0 >"$sensor/enable" || log "could not stop accelerometer streaming"
+	fi
+}
+
 start_cobalt() {
+	reading_power
 	stop_boot_led
 	export COBALT_STANDALONE=1 COBALT_DEVICE=vision5
 	export KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION

@@ -1,7 +1,7 @@
 # Cobalt on the Tolino Vision 5
 
 Builds [Cobalt](https://github.com/BandarLabs/Cobalt) (commit `0f54a59`) for
-the Tolino Vision 5 (E70K00) with its stock 3.0.35 kernel. Choose a temporary
+the Tolino Vision 5 (E70K00) with the 3.0.35 kernel from stock firmware. Choose a temporary
 RAM test or a small permanent boot image with a separate system archive.
 Both default to Launcher, Settings, Books, Panels and App Store.
 
@@ -56,6 +56,10 @@ fastboot boot vision5-ramtest.img
 - `make-ram-image.py` refuses any stock image but the known 16.2.0 one unless
   you pass `--allow-unknown-stock`. It also refuses a damaged initramfs, one
   with a block device in it and images over 128 MiB.
+- **Use the new image builder for both boot modes.** In the output image it
+  limits the 16.2.0 kernel's USB resume wake lock to 500 ms. Replacing just
+  the system archive leaves the original sleep blocker in place. The stock
+  input file and any unknown kernel stay unchanged.
 - `--wifi-module` takes `/system/wifi/8189fs.ko` from the stock 16.2.0 system.
   Without it there is no Wi-Fi. Never publish an image that contains it.
 - `--adbd-from` takes a boot image whose `adbd` keeps root. Without it the
@@ -192,13 +196,17 @@ set again at the next start.
 
 Both boot images request suspend-to-RAM after the apps save and the panel
 finishes refreshing. Closing a sleep cover also requests sleep. A missed
-save deadline cancels sleep. The helper stops Wi-Fi, syncs storage, disables
-touch wake where supported and releases the RAM test wake lock. Press Power
-or open the cover to resume. Wi-Fi reconnects in the background.
+save deadline cancels sleep. Finish USB transfers first. The helper closes
+MTP and ADB, disables USB, stops Wi-Fi, syncs storage, disables touch wake
+where supported and releases the RAM test wake lock. Press Power or open the
+cover to resume. USB services restart and Wi-Fi reconnects in the background.
 
-The kernel can defer suspend while another wake lock is held, for example
-over USB. The RAM test restart timer pauses in suspend. Check
-`/tmp/ramtest.log` for helper errors and `/tmp/wifi.log` for radio startup.
+The RAM test restart timer pauses in suspend. After an unplugged sleep, check
+`/tmp/ramtest.log` for a new `suspend: finish` number, a duration close to
+the sleep interval and `exit suspend, ret = 0`. An unchanged number can mean
+a blocked request. The log also lists active locks just before the request
+and on wake. The reader deliberately holds `ramtest` at both sampling points.
+See `/tmp/wifi.log` for radio startup.
 Suspend, wake and battery life still need verification on the reader.
 
 ### Comics in Panels

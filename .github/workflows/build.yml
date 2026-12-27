@@ -91,6 +91,6 @@ jobs:
       - name: Check the shell scripts
         run: |
           shellcheck --severity=warning --external-sources --source-path=SCRIPTDIR scripts/build-all.sh
-          shellcheck --severity=warning --shell=dash initramfs/{init,power,wifi-event,dhcp-event}
+          shellcheck --severity=warning --shell=dash initramfs/{init,power,sleep-control,wifi-event,dhcp-event}
       - name: Run the patched crates' tests
         run: bash scripts/build-all.sh --install-deps musl cobalt-tests

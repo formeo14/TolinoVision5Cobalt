@@ -1,8 +1,17 @@
 diff --git a/crates/kobo-abi/src/lib.rs b/crates/kobo-abi/src/lib.rs
-index ee53402..e044caa 100644
+index ee53402..3dc1dc2 100644
 --- a/crates/kobo-abi/src/lib.rs
 +++ b/crates/kobo-abi/src/lib.rs
-@@ -894,6 +894,10 @@ pub mod input {
+@@ -883,6 +883,8 @@ pub mod input {
+     pub const EV_KEY: u16 = 0x01;
+     pub const EV_ABS: u16 = 0x03;
+     pub const EV_MSC: u16 = 0x04;
++    pub const EV_SW: u16 = 0x05;
++    pub const SW_LID: u16 = 0;
+     /// The one `EV_MSC` code the NTX kernels use: digested accelerometer
+     /// orientation, delivered on the `gpio-keys` node.
+     pub const MSC_RAW: u16 = 0x03;
+@@ -894,6 +896,10 @@ pub mod input {
      /// assigned where the pose is known. Captured on a Libra 2 on 2026-08-23.
      pub const KEY_PAGE_193: u16 = 193;
      pub const KEY_PAGE_194: u16 = 194;
@@ -13,7 +22,24 @@ index ee53402..e044caa 100644
      pub const SYN_REPORT: u16 = 0;
      /// Ends one contact inside a frame on a controller that reports contacts
      /// as an anonymous list rather than in numbered slots.
-@@ -1322,6 +1326,26 @@ pub mod mxcfb {
+@@ -984,6 +990,16 @@ pub mod input {
+         ior(b'E', 0x18, bytes)
+     }
+
++    /// Read bit zero (SW_LID) of the evdev switch bitmap.
++    ///
++    /// # Errors
++    /// Returns the kernel error from EVIOCGSW.
++    pub fn lid_closed(file: &File) -> io::Result<bool> {
++        let mut switches = [0_u8; 4];
++        query_ioctl_bytes(file, ior(b'E', 0x1b, 4), &mut switches)?;
++        Ok(switches[0] & 1 != 0)
++    }
++
+     /// Reads whether one key is currently held down.
+     ///
+     /// This is how a listener starts from the truth instead of from whatever
+@@ -1322,6 +1338,26 @@ pub mod mxcfb {
      const _: [(); 28] = [(); std::mem::size_of::<MxcfbAltBufferData>()];
      const _: [(); 72] = [(); std::mem::size_of::<MxcfbUpdateData>()];
  
@@ -40,7 +66,7 @@ index ee53402..e044caa 100644
      pub const MXCFB_SEND_UPDATE: u64 = iow(b'F', 0x2e, 72);
      pub const MXCFB_WAIT_FOR_UPDATE_COMPLETE: u64 = iowr(b'F', 0x2f, 8);
  
-@@ -1343,6 +1367,16 @@ pub mod mxcfb {
+@@ -1343,6 +1379,16 @@ pub mod mxcfb {
          mutating_ioctl(file, MXCFB_SEND_UPDATE, update)
      }
  
@@ -57,7 +83,7 @@ index ee53402..e044caa 100644
      /// Waits for the EPDC marker and returns its collision-test result.
      ///
      /// # Errors
-@@ -1590,7 +1624,13 @@ pub mod sandbox {
+@@ -1590,7 +1636,13 @@ pub mod sandbox {
                  return Err(io::Error::last_os_error());
              }
              if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
@@ -72,7 +98,7 @@ index ee53402..e044caa 100644
              }
              let filter = install_filter(&self.program);
              #[cfg(target_arch = "arm")]
-@@ -1617,6 +1657,15 @@ pub mod sandbox {
+@@ -1617,6 +1669,15 @@ pub mod sandbox {
              {
                  return Err(io::Error::last_os_error());
              }
@@ -88,7 +114,7 @@ index ee53402..e044caa 100644
              Ok(())
          }
      }
-@@ -1773,9 +1822,19 @@ pub mod sandbox {
+@@ -1773,9 +1834,19 @@ pub mod sandbox {
              | libc::PTRACE_O_TRACEFORK
              | libc::PTRACE_O_TRACEVFORK
              | libc::PTRACE_O_TRACECLONE
@@ -111,7 +137,7 @@ index ee53402..e044caa 100644
          ptrace_syscall(pid, 0)?;
          Ok(pid)
      }
-@@ -1949,12 +2008,17 @@ pub mod sandbox {
+@@ -1949,12 +2020,17 @@ pub mod sandbox {
  
      #[cfg(all(target_os = "linux", target_arch = "arm"))]
      fn syscall_is_denied(number: u32, first_argument: u32) -> bool {
@@ -135,7 +161,7 @@ index ee53402..e044caa 100644
      }
  
      #[cfg(all(target_os = "linux", target_arch = "arm"))]
-@@ -2052,6 +2116,67 @@ pub mod sandbox {
+@@ -2052,6 +2128,67 @@ pub mod sandbox {
          }
      }
  
@@ -203,7 +229,7 @@ index ee53402..e044caa 100644
      /// One classic BPF instruction, laid out as `struct sock_filter` is on
      /// every Linux target. It is a type of this crate's own rather than the
      /// libc one so the program can be assembled, read back and run on a
-@@ -4189,6 +4314,7 @@ mod tests {
+@@ -4189,6 +4326,7 @@ mod tests {
          assert_eq!(hwtcon::HWTCON_SEND_UPDATE, 0x4024_462e);
          assert_eq!(hwtcon::HWTCON_WAIT_FOR_UPDATE_COMPLETE, 0xc008_462f);
          assert_eq!(mxcfb::MXCFB_SEND_UPDATE, 0x4048_462e);
@@ -211,7 +237,7 @@ index ee53402..e044caa 100644
          assert_eq!(mxcfb::MXCFB_WAIT_FOR_UPDATE_COMPLETE, 0xc008_462f);
          assert_eq!(ior(b'E', 0x75, 24), 0x8018_4575);
          assert_eq!(iow(b'F', 0x2e, 36), 0x4024_462e);
-@@ -4250,6 +4376,14 @@ mod tests {
+@@ -4250,6 +4388,14 @@ mod tests {
          assert_eq!(offset_of!(mxcfb::MxcfbUpdateData, quant_bit), 40);
          assert_eq!(offset_of!(mxcfb::MxcfbUpdateData, alt_buffer_data), 44);
  
@@ -1470,7 +1496,7 @@ index 3ea407d..097d12a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 41744b0..0f20678 100644
+index 41744b0..2d252fb 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
 @@ -35,7 +35,11 @@
@@ -1745,6 +1771,15 @@ index 41744b0..0f20678 100644
              wallpaper.expire(now);
              if let Some(radio) = bluetooth.as_ref().filter(|radio| radio.scan_expired(now)) {
                  while_beating(watchdog, || radio.stop_scan());
+@@ -4910,7 +5036,7 @@ fn host_applications(
+             // Closing a cover can ask for sleep in place, never a restart.
+             // Retry a refusal because a finger still on the glass when the
+             // cover closed would otherwise leave the reader awake inside it.
+-            if kernel_sleep.is_none()
++            if (!standalone && kernel_sleep.is_none())
+                 || in_place_spent
+                 || power.state() != kobod::power::State::Awake
+             {
 @@ -5194,6 +5320,7 @@ fn host_applications(
                  // So a charger pulled out while nobody is touching the panel
                  // is noticed in seconds rather than at the next heartbeat.
@@ -2023,7 +2058,7 @@ index 41744b0..0f20678 100644
                                      kobo_protocol::DeviceRequest::MarkNoticesRead => {
                                          notices_changed = notices.mark_read();
                                          kobo_protocol::DeviceResult::Done
-@@ -7579,6 +7826,66 @@ fn host_applications(
+@@ -7579,6 +7826,68 @@ fn host_applications(
                      }
                  }
              }
@@ -2070,12 +2105,14 @@ index 41744b0..0f20678 100644
 +                            wash_due = None;
 +                            wash_base = None;
 +                            washed_lines.clear();
-+                            wallpaper.draw(
-+                                display,
-+                                whole_screen,
-+                                wifi.as_ref(),
-+                            );
++                            // Use the local picture. A feed fetch must not race radio teardown.
++                            wallpaper = desk::Clock::default();
 +                            panel.asleep = true;
++                            if !paint_sleeping(display, whole_screen, true) {
++                                if let Some(cancel) = power.abort(kobod::power::Refusal::Panel) {
++                                    apply_power_effect(&mut apps, cancel)?;
++                                }
++                            }
 +                        }
 +                    }
 +                    Err(reason) => {
@@ -2090,7 +2127,7 @@ index 41744b0..0f20678 100644
              // Every application's work, not just the one on the panel. That is
              // the point of a background application: the answer arrives whether
              // or not anybody is looking at it.
-@@ -7659,10 +7966,15 @@ fn host_applications(
+@@ -7659,10 +7968,11 @@ fn host_applications(
                      ceiling = last_activity + limits.ceiling;
                      continue;
                  }
@@ -2098,19 +2135,15 @@ index 41744b0..0f20678 100644
 -                    if let (kobod::power::Effect::Enter { generation }, Some(kernel)) =
 -                        (effect, kernel_sleep.as_ref())
 -                    {
-+                // With no stock reader to take over, even a machine without
-+                // kernel suspend must keep its session and rest in place.
-+                let decision = if dimmed.is_some() {
-+                    power.rest(navigation_millis)
-+                } else {
-+                    power.poll(navigation_millis, conditions, standalone || stays)
-+                };
-+                if let Some(effect) = decision {
++                // Behind the picture a finger can stay down. Keep the save,
++                // task and panel barriers, including their cancellation deadline.
++                conditions.input_quiet |= dimmed.is_some();
++                if let Some(effect) = power.poll(navigation_millis, conditions, standalone || stays) {
 +                    if let kobod::power::Effect::Enter { generation } = effect {
                          if !power.entered(generation) {
                              continue;
                          }
-@@ -7682,15 +7994,18 @@ fn host_applications(
+@@ -7682,15 +7992,17 @@ fn host_applications(
                          // pressed the power button a moment after waking the
                          // reader, while its radios were still coming back,
                          // watched it restart instead of sleep.
@@ -2125,14 +2158,13 @@ index 41744b0..0f20678 100644
 -                        let mut picture_up = false;
                          let mut clock = std::mem::take(&mut wallpaper);
 -                        let mut rest = if apps.iter().any(|app| app.shells.is_open()) {
-+                        // Keep the RAM test's wake lock. This kernel has no
-+                        // verified suspend/resume path. Rest until Power,
-+                        // consuming both edges and ignoring taps/page keys.
++                        // Android queues suspend. The rest loop still owns
++                        // Power and cover events after the kernel thaws us.
 +                        let mut rest = if standalone || apps.iter().any(|app| app.shells.is_open()) {
                              Some(None)
                          } else if free_to_sleep() {
                              None
-@@ -7719,6 +8034,9 @@ fn host_applications(
+@@ -7719,6 +8031,9 @@ fn host_applications(
                                  }
                                  picture_up = true;
                              }
@@ -2142,7 +2174,7 @@ index 41744b0..0f20678 100644
                              let slept = sleep_here(
                                  kernel,
                                  display,
-@@ -7751,6 +8069,7 @@ fn host_applications(
+@@ -7751,6 +8066,7 @@ fn host_applications(
                              }
                          };
                          light.back();
@@ -2150,7 +2182,7 @@ index 41744b0..0f20678 100644
                          let cover_moved = cover_watch.last;
                          // Whether anything was pressed or touched while the
                          // screen was coming back.
-@@ -7789,9 +8108,8 @@ fn host_applications(
+@@ -7789,9 +8105,8 @@ fn host_applications(
                              // is ignored until it lifts.
                              let _ = display.finish_pending();
                              blind = input_waiting(&events, &sender);
@@ -2162,7 +2194,7 @@ index 41744b0..0f20678 100644
                          }
                          match slept_here {
                              Slept::Woke(asleep, owner) => {
-@@ -7822,6 +8140,7 @@ fn host_applications(
+@@ -7822,6 +8137,7 @@ fn host_applications(
                                  }
                              }
                              Slept::Rested(rested) => {
@@ -2170,7 +2202,7 @@ index 41744b0..0f20678 100644
                                  say(&format!("rested for {}", how_long(rested)));
                                  slept = true;
                                  wake_watch.woke(
-@@ -8263,6 +8582,19 @@ impl<'a> Dimmed<'a> {
+@@ -8263,6 +8579,19 @@ impl<'a> Dimmed<'a> {
              self.off = false;
          }
      }
@@ -2190,24 +2222,85 @@ index 41744b0..0f20678 100644
  }
  
  /// Why this reader cannot sleep here as it stands, where no amount of
-@@ -8727,10 +9059,10 @@ fn rest_here(
+@@ -8688,7 +9017,22 @@ const REST_HOLD_LIMIT: usize = 4096;
+ /// reachable.
+ const REST_LOOK: Duration = Duration::from_secs(2);
+
+-/// Rests without the kernel: the sleeping picture, the light off, touch and
++// Serialize the two requests, including rollback on a failed or timed-out
++// sleep. The helper backgrounds radio startup and never waits for input.
++fn sleep_control(action: &str) -> bool {
++    match Command::new("/bin/timeout")
++        .args(["-s", "KILL", "6", "/sbin/sleep-control", action])
++        .stdin(Stdio::null())
++        .status()
++    {
++        Ok(status) if status.success() => return true,
++        Ok(status) => say(&format!("sleep-control {action} exited with {status}")),
++        Err(error) => say(&format!("could not run sleep-control {action}: {error}")),
++    }
++    false
++}
++
++/// Rests with the sleeping picture, the light off, touch and
+ /// page buttons ignored, until the power button is pressed or the reader is
+ /// free to sleep properly.
+ ///
+@@ -8708,8 +9052,8 @@ const REST_LOOK: Duration = Duration::from_secs(2);
+ /// The loop is paused, as it is while the kernel sleeps. What arrives for it
+ /// meanwhile other than input is held and given back in order when the rest
+ /// ends. The press that ends it is used up here, and so is its release, so
+-/// neither reaches the loop as a new request to sleep. The radios stay as
+-/// they are, so a reader set to keep Wi-Fi on keeps it.
++/// neither reaches the loop as a new request to sleep. Only standalone
++/// uses Android suspend and powers down the radio here.
+ #[allow(
+     clippy::too_many_arguments,
+     reason = "each is a separate piece of hardware"
+@@ -8727,11 +9071,23 @@ fn rest_here(
      wifi: Option<&kobo_hal::wifi::Wifi>,
      free: Option<Duration>,
  ) -> Rested {
+-    if !picture_up {
 +    light.off();
-     if !picture_up {
++    let standalone = kobo_hal::standalone();
++    let mut suspended = false;
++    if standalone {
++        if !picture_up && !paint_sleeping(display, whole_screen, true) {
++            return Rested::Woke(Duration::ZERO);
++        }
++        suspended = sleep_control("sleep");
++        if !suspended {
++            sleep_control("wake");
++        }
++    } else if !picture_up {
          clock.draw(display, whole_screen, wifi);
      }
 -    light.off();
-     trace("resting instead of asking the kernel to sleep");
+-    trace("resting instead of asking the kernel to sleep");
++    // Cover changes arrive on a separate channel. Check it well within
++    // the kernel's half-second grace period after an unclaimed wake.
++    let poll = Duration::from_millis(if suspended { 100 } else { 500 });
      let started = Instant::now();
      let mut kept = Vec::new();
-@@ -8748,7 +9080,13 @@ fn rest_here(
+     // A task's result being ready is only a nudge to look, and one nudge is
+@@ -8742,13 +9098,23 @@ fn rest_here(
+     let mut looked = Instant::now();
+     let ended = loop {
+         watchdog.beat();
+-        match events.recv_timeout(Duration::from_millis(500)) {
++        match events.recv_timeout(poll) {
+             Ok(Event::Gpio(GpioEvent::Button {
+                 button: gpio::Button::Power,
                  pressed: true,
              })) => {
                  let rested = started.elapsed();
 -                let until = Instant::now() + Duration::from_secs(2);
-+                let standalone = kobo_hal::standalone();
++                // Take the lock on the press, before waiting for release.
++                if suspended {
++                    sleep_control("wake");
++                    suspended = false;
++                }
 +                let until = Instant::now()
 +                    + if standalone {
 +                        power_off::BUTTON.left(Instant::now()).unwrap_or_default()
@@ -2217,7 +2310,7 @@ index 41744b0..0f20678 100644
                  while let Some(left) = until.checked_duration_since(Instant::now()) {
                      match events.recv_timeout(left) {
                          Ok(Event::Gpio(GpioEvent::Button {
-@@ -8763,6 +9101,8 @@ fn rest_here(
+@@ -8763,6 +9129,8 @@ fn rest_here(
                          Ok(other) => kept.push(other),
                      }
                  }
@@ -2226,7 +2319,66 @@ index 41744b0..0f20678 100644
                  break Rested::Woke(rested);
              }
              // A question from a computer is dropped with the input it
-@@ -9205,6 +9545,25 @@ fn end_for_battery(
+@@ -8788,9 +9156,15 @@ fn rest_here(
+         if cover.opened() {
+             break Rested::Woke(started.elapsed());
+         }
+-        clock.poll(display, whole_screen);
++        // A USB lock or an RTC interrupt can leave us running while
++        // Android still forbids drawing. Leave the picture alone.
++        if !suspended {
++            clock.poll(display, whole_screen);
++        }
+         if looked.elapsed() >= REST_LOOK {
+-            clock.check_rest(display, whole_screen, wifi);
++            if !suspended {
++                clock.check_rest(display, whole_screen, wifi);
++            }
+             looked = Instant::now();
+             if free.is_some_and(|after| started.elapsed() >= after) && free_to_sleep() {
+                 break Rested::Free;
+@@ -8807,6 +9181,11 @@ fn rest_here(
+             }
+         }
+     };
++    // Cover, shutdown, channel disconnect and queue overflow also leave
++    // rest. Complete late resume before light.back() and the full repaint.
++    if suspended {
++        sleep_control("wake");
++    }
+     for event in kept {
+         let _ = sender.send(event);
+     }
+@@ -8825,13 +9204,13 @@ fn rest_here(
+ /// MediaTek-chip reader refuses to suspend while the panel is still powered.
+ ///
+ /// A fresh planner, as for the restart notice, so the whole panel is drawn
+-/// rather than diffed against the session's last frame. A paint that fails
+-/// is only logged: the reader still sleeps, showing what it showed before.
++/// rather than diffed against the session's last frame. Standalone checks
++/// the result before handing the panel over to early suspend.
+ fn show_sleeping(display: &DisplaySession, whole_screen: Rect) {
+     paint_sleeping(display, whole_screen, true);
+ }
+
+-fn paint_sleeping(display: &DisplaySession, whole_screen: Rect, scheduled: bool) {
++fn paint_sleeping(display: &DisplaySession, whole_screen: Rect, scheduled: bool) -> bool {
+     let surface = sleeping_picture(
+         whole_screen,
+         display.colour().is_some(),
+@@ -8842,9 +9221,9 @@ fn paint_sleeping(display: &DisplaySession, whole_screen: Rect, scheduled: bool)
+         Painter::new(surface.width, surface.height).paint(display, whole_screen, &surface)
+     {
+         trace(&format!("the sleeping picture was not shown: {why}"));
+-        return;
++        return false;
+     }
+-    let _ = display.finish_pending();
++    display.finish_pending().is_ok()
+ }
+
+ /// The sleeping picture for a panel of `whole_screen`, with the battery's
+@@ -9205,6 +9584,25 @@ fn end_for_battery(
      generation: u64,
      visited: &[String],
      percent: u8,
@@ -2252,7 +2404,7 @@ index 41744b0..0f20678 100644
  ) -> String {
      let mut visited = visited.to_vec();
      let deadline = Instant::now() + BATTERY_SAVE_GRACE;
-@@ -9214,11 +9573,7 @@ fn end_for_battery(
+@@ -9214,11 +9612,7 @@ fn end_for_battery(
          visited.push(format!("{} closed after {} screens", app.name, app.painted));
          stop_hosted(app);
      }
@@ -2265,7 +2417,7 @@ index 41744b0..0f20678 100644
  }
  
  /// Asks every application to save, and serves what they ask of their own
-@@ -9343,6 +9698,7 @@ fn switch_to(
+@@ -9343,6 +9737,7 @@ fn switch_to(
      // done its work or been overtaken. If it was drawn, it is what the
      // surface holds, and the picture of the application under it was taken
      // when it was drawn over.
@@ -2273,7 +2425,7 @@ index 41744b0..0f20678 100644
      let covered = status.switcher.take().is_some_and(|open| open.drawn());
      if let Some(previous) = index_of(apps, front) {
          if !covered {
-@@ -10204,6 +10560,22 @@ fn start_application(
+@@ -10204,6 +10599,22 @@ fn start_application(
          identity_slot,
      } = launch;
      let mut command = application_command(&program, &child_socket, reader_offset_minutes());
@@ -2296,7 +2448,7 @@ index 41744b0..0f20678 100644
      // Settings shows the reader's Wi-Fi address, which an owner needs for
      // `--device` and for their router's client list. Applications cannot open
      // sockets, so the runtime looks it up for Settings and for nothing else:
-@@ -11749,6 +12121,11 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
+@@ -11749,6 +12160,11 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
  /// important the caller believes the frame to be.
  struct Painter {
      frames: FramePlanner,
@@ -2308,7 +2460,7 @@ index 41744b0..0f20678 100644
      /// Whether the next paint cleans what it repaints. See
      /// [`FramePlanner::plan_clean`].
      clean_next: bool,
-@@ -11759,6 +12136,9 @@ impl Painter {
+@@ -11759,6 +12175,9 @@ impl Painter {
          Self {
              frames: FramePlanner::new(width, height),
              clean_next: false,
@@ -2318,7 +2470,7 @@ index 41744b0..0f20678 100644
          }
      }
  
-@@ -11769,6 +12149,7 @@ impl Painter {
+@@ -11769,6 +12188,7 @@ impl Painter {
      /// longer there, the next paint would only redraw what changed and leave
      /// the rest of the picture showing through.
      fn forget(&mut self) {
@@ -2326,7 +2478,7 @@ index 41744b0..0f20678 100644
          self.frames.invalidate();
      }
  
-@@ -11788,6 +12169,14 @@ impl Painter {
+@@ -11788,6 +12208,14 @@ impl Painter {
          whole_screen: Rect,
          surface: &Surface,
      ) -> Result<(), String> {
@@ -2341,7 +2493,7 @@ index 41744b0..0f20678 100644
          let planned = if std::mem::take(&mut self.clean_next) {
              self.frames.plan_clean(surface)
          } else {
-@@ -11808,6 +12197,12 @@ impl Painter {
+@@ -11808,6 +12236,12 @@ impl Painter {
          surface: &Surface,
          damage: kobo_ui::Rect,
      ) -> Result<(), String> {
@@ -2354,7 +2506,7 @@ index 41744b0..0f20678 100644
          let Some(transition) = self.frames.plan_damage(surface, damage, PanelWaveform::Du) else {
              return Ok(());
          };
-@@ -11878,13 +12273,28 @@ impl Painter {
+@@ -11878,13 +12312,28 @@ impl Painter {
              let y = usize::try_from(update.region.y).map_err(|_| out_of_surface())?;
              let width = usize::try_from(update.region.width).map_err(|_| out_of_surface())?;
              let height = usize::try_from(update.region.height).map_err(|_| out_of_surface())?;
@@ -2390,7 +2542,7 @@ index 41744b0..0f20678 100644
          }
          .map_err(|error| format!("prepare the frame: {error}"))?;
          let converted = started.elapsed();
-@@ -11975,6 +12385,15 @@ impl TouchSink {
+@@ -11975,6 +12424,15 @@ impl TouchSink {
      /// Same policy as taps: between applications a press is dropped, not
      /// queued for whatever comes up next.
      fn send_gpio(&self, event: GpioEvent) {
@@ -3750,37 +3902,11 @@ index 0000000..9598db6
 +    assert_eq!(press(full, BRIGHT), full);
 +    assert_eq!(full.target(Hit::Slide(Control::Warmth, 30)), full);
 +}
-diff --git a/crates/kobod/src/power.rs b/crates/kobod/src/power.rs
-index e247b6a..178e39b 100644
---- a/crates/kobod/src/power.rs
-+++ b/crates/kobod/src/power.rs
-@@ -207,6 +207,21 @@ impl Power {
-         }
-     }
-
-+    /// Rests behind a sleeping picture that is already up, on a host with no
-+    /// reader to hand back to. Saves are waited for until the deadline, and
-+    /// then no longer: resting ends no program, so a late one still saves.
-+    /// Tasks and the panel, which go on as they were, are not waited for.
-+    pub fn rest(&mut self, now: u64) -> Option<Effect> {
-+        if self.state != State::Preparing || (!self.waiting.is_empty() && now < self.deadline) {
-+            return None;
-+        }
-+        self.waiting.clear();
-+        self.state = State::Ready;
-+        Some(Effect::Enter {
-+            generation: self.generation,
-+        })
-+    }
-+
-     /// Check again immediately before entering the backend. A wake or abort
-     /// during preparation invalidates its outstanding entry decision.
-     pub fn entered(&mut self, generation: u64) -> bool {
 diff --git a/crates/kobod/src/device/sleep_tests.rs b/crates/kobod/src/device/sleep_tests.rs
-index 89b85ec..54cc791 100644
+index 89b85ec..ba5542a 100644
 --- a/crates/kobod/src/device/sleep_tests.rs
 +++ b/crates/kobod/src/device/sleep_tests.rs
-@@ -228,3 +228,54 @@ fn reopening_during_a_save_cancels_entry_before_the_wallpaper() {
+@@ -228,3 +228,52 @@ fn reopening_during_a_save_cancels_entry_before_the_wallpaper() {
      assert_eq!(power.state(), State::Awake);
      assert_eq!(cover.ready(now + super::STATUS_POLL), None);
  }
@@ -3800,39 +3926,37 @@ index 89b85ec..54cc791 100644
 +        tasks_idle: false,
 +        panel_idle: false,
 +    };
++    let ready = Conditions { tasks_idle: true, panel_idle: true, ..busy };
 +    let mut power = Power::default();
-+    assert_eq!(power.rest(0), None);
 +    let begun = power.begin(&[7, 9], 10, SleepReason::PowerButton, busy);
 +    assert_eq!(begun, Ok(Effect::Prepare { generation: 1 }));
-+    assert_eq!(power.rest(11), None);
 +    assert_eq!(power.acknowledge(7, 1, true), None);
-+    assert_eq!(power.rest(12), None);
++    assert_eq!(power.poll(12, ready, true), None);
 +    assert_eq!(power.acknowledge(9, 1, true), None);
-+    // Tasks and the panel are still busy, which only a handback waits for.
 +    assert_eq!(power.poll(13, busy, true), None);
-+    assert_eq!(power.rest(13), Some(Effect::Enter { generation: 1 }));
++    assert_eq!(power.poll(14, Conditions { panel_idle: false, ..ready }, true), None);
++    assert_eq!(power.poll(15, ready, true), Some(Effect::Enter { generation: 1 }));
 +    assert!(power.entered(1));
 +    assert_eq!(power.state(), State::Suspended);
 +    assert!(power.wake(WakeReason::PowerButton).is_some());
-+    assert_eq!(power.rest(14), None);
 +
-+    // An application that never answers cannot keep a dark reader awake.
-+    let begun = power.begin(&[7], 20, SleepReason::PowerButton, busy);
++    // Never freeze an app that missed its save deadline.
++    let begun = power.begin(&[7], 20, SleepReason::PowerButton, ready);
 +    assert_eq!(begun, Ok(Effect::Prepare { generation: 2 }));
-+    assert_eq!(power.rest(19 + PREPARE_TIMEOUT_MILLIS), None);
++    assert_eq!(power.poll(19 + PREPARE_TIMEOUT_MILLIS, ready, true), None);
 +    assert_eq!(
-+        power.rest(20 + PREPARE_TIMEOUT_MILLIS),
-+        Some(Effect::Enter { generation: 2 })
++        power.poll(20 + PREPARE_TIMEOUT_MILLIS, ready, true),
++        Some(Effect::Resume { generation: 2, reason: WakeReason::Cancelled })
 +    );
-+    assert!(power.entered(2));
++    assert_eq!(power.last_refusal(), Some(Refusal::Deadline));
++    assert!(!power.entered(2));
 +
 +    // Pressed again while it is still saving, it wakes and stays awake.
-+    assert!(power.wake(WakeReason::PowerButton).is_some());
-+    let begun = power.begin(&[7], 30, SleepReason::PowerButton, busy);
++    let begun = power.begin(&[7], 30, SleepReason::PowerButton, ready);
 +    assert_eq!(begun, Ok(Effect::Prepare { generation: 3 }));
 +    assert!(power.wake(WakeReason::PowerButton).is_some());
 +    assert_eq!(power.acknowledge(7, 3, true), None);
-+    assert_eq!(power.rest(40 + PREPARE_TIMEOUT_MILLIS), None);
++    assert_eq!(power.poll(40 + PREPARE_TIMEOUT_MILLIS, ready, true), None);
 +    assert_ne!(power.last_refusal(), Some(Refusal::Deadline));
 +}
 diff --git a/examples/books/src/stats.rs b/examples/books/src/stats.rs
@@ -4828,3 +4952,49 @@ index 0000000..4edcb17
 +        }
 +    }
 +}
+diff --git a/crates/kobo-hal/src/cover.rs b/crates/kobo-hal/src/cover.rs
+index 416fa46..2396ba1 100644
+--- a/crates/kobo-hal/src/cover.rs
++++ b/crates/kobo-hal/src/cover.rs
+@@ -166,6 +166,10 @@ impl CoverSensor {
+                 magnet = Magnet::Present;
+             }
+         }
++        // The Vision 5 TLE4913 driver can use SW_LID instead of a key.
++        if crate::standalone() && input::lid_closed(&file).unwrap_or(false) {
++            magnet = Magnet::Present;
++        }
+         let (sender, changes) = mpsc::channel();
+         thread::Builder::new()
+             .name("cover".to_owned())
+@@ -254,8 +258,13 @@ fn read_forever(mut file: File, initial: Magnet, sender: &mpsc::Sender<Magnet>)
+
+ /// The state one raw event means, or `None` when it is about something else.
+ fn cover_state(bytes: &[u8]) -> Option<Magnet> {
++    cover_state_for(bytes, crate::standalone())
++}
++
++fn cover_state_for(bytes: &[u8], standalone: bool) -> Option<Magnet> {
+     let event = InputEvent32::decode(bytes)?;
+-    if event.kind != input::EV_KEY || !COVER_KEYS.contains(&event.code) {
++    let lid = standalone && event.kind == input::EV_SW && event.code == input::SW_LID;
++    if !lid && (event.kind != input::EV_KEY || !COVER_KEYS.contains(&event.code)) {
+         return None;
+     }
+     Magnet::from_value(event.value)
+@@ -308,6 +317,15 @@ mod tests {
+         bytes
+     }
+
++    #[test]
++    fn vision5_lid_switch_wakes_only_on_open() {
++        use super::cover_state_for;
++        assert_eq!(cover_state_for(&event(5, 0, 1), true), Some(Magnet::Present));
++        assert_eq!(cover_state_for(&event(5, 0, 0), true), Some(Magnet::Absent));
++        assert_eq!(cover_state_for(&event(5, 2, 1), true), None);
++        assert_eq!(cover_state_for(&event(5, 0, 1), false), None);
++    }
++
+     #[test]
+     fn a_press_is_a_magnet_arriving_and_a_release_is_it_leaving() {
+         assert_eq!(cover_state(&event(1, 35, 1)), Some(Magnet::Present));

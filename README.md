@@ -67,7 +67,7 @@ fastboot boot vision5-ramtest.img
 - By default the image creates no device node for the internal storage or raw
   memory and mounts no storage, so settings and Wi-Fi passwords are gone after a
   restart. The rescue shell is root, so it could still do both.
-- It restarts into the stock system after 60 minutes. `touch /tmp/stay` in the
+- It restarts into the stock system after 60 awake minutes. `touch /tmp/stay` in the
   shell cancels that. A frozen kernel cannot restart itself, and whether
   holding the power button then helps is **not measured**.
 
@@ -190,8 +190,16 @@ triggers the hardware reset, which saves nothing.
 Brightness and warmth are kept in `.adds/cobalt/state/vision5-light.txt` and
 set again at the next start.
 
-The RAM image keeps its wake lock, so the CPU and Wi-Fi can still use power
-and the automatic restart timer still runs. Kernel suspend remains unverified.
+Both boot images request suspend-to-RAM after the apps save and the panel
+finishes refreshing. Closing a sleep cover also requests sleep. A missed
+save deadline cancels sleep. The helper stops Wi-Fi, syncs storage, disables
+touch wake where supported and releases the RAM test wake lock. Press Power
+or open the cover to resume. Wi-Fi reconnects in the background.
+
+The kernel can defer suspend while another wake lock is held, for example
+over USB. The RAM test restart timer pauses in suspend. Check
+`/tmp/ramtest.log` for helper errors and `/tmp/wifi.log` for radio startup.
+Suspend, wake and battery life still need verification on the reader.
 
 ### Comics in Panels
 

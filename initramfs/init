@@ -243,80 +243,6 @@ programs_from_image() {
 	grep -Fq " $COBALT tmpfs " /proc/mounts
 }
 
-retry() {
-	tries=0
-	until "$@" >>/tmp/wifi.log 2>&1; do
-		tries=$((tries + 1))
-		if [ $tries -ge 10 ] || [ -e /tmp/stopping ]; then
-			return 1
-		fi
-		sleep 1
-	done
-}
-
-# Cobalt's settings join and leave networks through wpa_cli. The address comes
-# from wifi-event, which wpa_cli starts on every change.
-wifi() {
-	module=/lib/modules/8189fs.ko
-	if $permanent; then
-		module=${COBALT%/bin}/8189fs.ko
-		if [ ! -s "$module" ]; then
-			log "wifi: missing or empty $module"
-			return 1
-		fi
-	fi
-	[ -e "$module" ] || return 0
-	if ! insmod "$module" ifname=wlan0 if2name=p2p0; then
-		log "wifi: $module did not load"
-		return 1
-	fi
-	tries=0
-	while [ ! -e /sys/class/net/wlan0 ]; do
-		if [ $tries -ge 15 ]; then
-			log "wifi: no wlan0 after $tries seconds"
-			return 1
-		fi
-		sleep 1
-		tries=$((tries + 1))
-	done
-	# This driver can ignore if2name. Cobalt ignores Wi-Fi Direct interfaces
-	# named p2p*, but two wlan interfaces would make the radio ambiguous.
-	if [ -e /sys/class/net/wlan1 ] && ! ip link set wlan1 name p2p0; then
-		log "wifi: could not rename wlan1 to p2p0"
-	fi
-	wifi_connect &
-}
-
-wifi_connect() {
-	if ! retry ifconfig wlan0 up; then
-		log "wifi: wlan0 could not be switched on, see /tmp/wifi.log"
-		return 1
-	fi
-	[ ! -e /tmp/stopping ] || return 1
-	networks=${COBALT%/bin}/wpa_supplicant.conf
-	if [ ! -s "$networks" ]; then
-		{
-			echo "ctrl_interface=/var/run/wpa_supplicant"
-			echo "update_config=1"
-		} >"$networks"
-	fi
-	if ! wpa_supplicant -B -i wlan0 -D nl80211 -c "$networks" >>/tmp/wifi.log 2>&1; then
-		log "wifi: wpa_supplicant did not start, see /tmp/wifi.log"
-		return 1
-	fi
-	# It fails until wpa_supplicant answers. Without it nothing would ask for an
-	# address.
-	if ! retry wpa_cli -B -i wlan0 -a /sbin/wifi-event; then
-		log "wifi: wpa_cli did not start, so no address, see /tmp/wifi.log"
-		return 1
-	fi
-	# The connection may have been faster than wpa_cli.
-	if wpa_cli -i wlan0 status | grep -qx wpa_state=COMPLETED; then
-		/sbin/wifi-event wlan0 CONNECTED
-	fi
-	log "wifi: wlan0 is ready"
-}
-
 # Stock 16.2.0 lit_ctl accepts one command per write. Channel 4 drives
 # the boot thread's status LED. Zero duty stops the thread and releases
 # the GPIO. Also cancel the channel's blink timer.
@@ -336,7 +262,10 @@ start_cobalt() {
 	while [ $run -le 5 ] && [ ! -e /tmp/stopping ]; do
 		log "cobalt: start $run of 5"
 		$COBALT/kobod --present $COBALT/kobo-launcher >>/tmp/cobalt.log 2>&1
-		log "cobalt: exit $?, see /tmp/cobalt.log"
+		result=$?
+		# Recover if the host died in the rest loop.
+		[ ! -e /tmp/sleeping ] || /sbin/sleep-control wake
+		log "cobalt: exit $result, see /tmp/cobalt.log"
 		run=$((run + 1))
 		sleep 3
 	done
@@ -355,7 +284,7 @@ log "kernel $(uname -r)"
 rescue
 if $permanent; then
 	if storage 2>>"$LOG"; then
-		wifi 2>>"$LOG"
+		/sbin/sleep-control boot 2>>"$LOG"
 		start_cobalt
 	else
 		log "system: staying in USB rescue mode"
@@ -364,7 +293,7 @@ else
 	log "restarting in $MINUTES minutes unless /tmp/stay exists"
 	storage 2>>"$LOG"
 	if programs_from_image; then
-		wifi
+		/sbin/sleep-control boot
 	else
 		log "storage: mmcblk0p4 is mounted without the programs of this image"
 	fi

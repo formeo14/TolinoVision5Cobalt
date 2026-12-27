@@ -6,8 +6,10 @@ import importlib.util
 import io
 import pathlib
 import re
+import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -268,6 +270,98 @@ class ImageTest(unittest.TestCase):
         self.assertIn(b"bin/sh\0", archive)
         self.assertIn(b"busybox", archive)
         self.assertEqual(mkcpio.pack([]), mkcpio.pack([]))
+
+
+@unittest.skipUnless(shutil.which("dash"), "requires dash")
+class SleepControlTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        for name in ("tmp", "etc", "lib/modules", "sys/class/net/wlan0", "sys/class/net/wlan1",
+                     "sys/module", "sys/power", "mnt/onboard/.adds/cobalt"):
+            (self.root / name).mkdir(parents=True, exist_ok=True)
+        self.touch = self.root / "sys/bus/i2c/devices/1-0024/power/wakeup"
+        self.touch.parent.mkdir(parents=True)
+        self.touch.write_bytes(b"enabled\n")
+        self.power = self.root / "sys/power"
+        # Run the real state machine against a private tree. No system
+        # commands on PATH, only the file utilities and stubs below.
+        helper = (SCRIPTS.parent / "initramfs/sleep-control").read_text()
+        helper = helper.replace("export PATH=/sbin:/bin", "PATH=./no-commands")
+        helper = re.sub(r"(?<![a-z])/(sys|etc|mnt|tmp|lib|sbin)/", r"./\1/", helper)
+        stubs = """
+mkdir() { command -p mkdir "$@"; }
+rmdir() { command -p rmdir "$@"; }
+rm() { command -p rm "$@"; }
+cat() { command -p cat "$@"; }
+grep() { command -p grep "$@"; }
+record() { echo "$*" >>calls; }
+timeout() { shift 3; if [ "$1" = cat ]; then record "$@"; fi; "$@"; }
+pidof() { return 1; }
+killall() { record killall "$@"; }
+sync() { record sync; }
+insmod() { record insmod "$@"; mkdir sys/module/8189fs; }
+rmmod() { record rmmod "$@"; rmdir sys/module/8189fs; }
+ifconfig() { record ifconfig "$@"; }
+ip() { record ip "$@"; }
+wpa_cli() { record wpa_cli "$@"; }
+wpa_supplicant() { record wpa_supplicant "$@"; }
+"""
+        (self.root / "helper").write_bytes((stubs + helper + '\nstatus=$?\nwait\nexit "$status"\n').encode())
+
+    def control(self, action, expected=0):
+        proc = subprocess.run(["dash", "helper", action], cwd=self.root, timeout=10,
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, expected, proc.stderr)
+
+    def test_sleep_wake_and_repeated_wake(self):
+        for module in ("lib/modules/8189fs.ko", "mnt/onboard/.adds/cobalt/8189fs.ko"):
+            with self.subTest(module=module):
+                if module.startswith("mnt/"):
+                    (self.root / "etc/permanent-boot").touch()
+                (self.root / module).write_bytes(b"driver")
+                (self.root / "sys/module/8189fs").mkdir(exist_ok=True)
+                calls = self.root / "calls"
+                calls.write_bytes(b"")
+                self.control("sleep")
+                self.assertEqual((self.power / "state").read_text(), "mem\n")
+                self.assertEqual((self.power / "wake_unlock").read_text(), "ramtest\n")
+                self.assertEqual(self.touch.read_text(), "disabled\n")
+                self.assertEqual(calls.read_text().splitlines(), [
+                    "wpa_cli -i wlan0 disconnect", "killall wpa_cli wpa_supplicant udhcpc",
+                    "ifconfig wlan0 down", "rmmod 8189fs", "sync"])
+                self.control("wake")
+                self.control("wake")
+                self.assertEqual((self.power / "wake_lock").read_text(), "ramtest\n")
+                self.assertEqual((self.power / "state").read_text(), "on\n")
+                self.assertEqual(self.touch.read_text(), "enabled\n")
+                log = calls.read_text()
+                self.assertIn(f"insmod ./{module} ifname=wlan0 if2name=p2p0", log)
+                self.assertIn("ip link set wlan1 name p2p0", log)
+                self.assertEqual(log.count("wpa_supplicant -B"), 1)
+                self.assertIn("wpa_cli -B -i wlan0 -a ./sbin/wifi-event", log)
+                self.assertFalse((self.root / "tmp/wifi-starting").exists())
+
+    def test_sleep_preserves_disabled_touch_and_uses_fb_handshake(self):
+        self.touch.write_bytes(b"disabled")
+        for name in ("wait_for_fb_sleep", "wait_for_fb_wake"):
+            (self.power / name).touch()
+        self.control("sleep")
+        self.control("wake")
+        self.assertEqual(self.touch.read_bytes(), b"disabled")
+        self.assertEqual((self.root / "calls").read_text().splitlines(), [
+            "sync", "cat ./sys/power/wait_for_fb_sleep ./sys/power/wait_for_fb_wake",
+            "cat ./sys/power/wait_for_fb_wake"])
+
+    def test_failed_unlock_rolls_back_without_a_radio(self):
+        (self.power / "wake_unlock").mkdir()
+        self.control("sleep", expected=1)
+        self.assertEqual((self.power / "state").read_text(), "on\n")
+        self.assertEqual((self.power / "wake_lock").read_text(), "ramtest\n")
+        self.assertEqual(self.touch.read_text(), "enabled\n")
+        self.assertFalse((self.root / "tmp/sleeping").exists())
+        self.assertEqual((self.root / "calls").read_text(), "sync\n")
 
 
 class ScriptTest(unittest.TestCase):

@@ -80,6 +80,35 @@ two-dot calibration on the first start.
 Also `MSC_RAW` (3) and switches 0 and 2. **Not measured:** which page button
 sends 191. The patch reads 191 as back and 192 as forward.
 
+## Suspend and wake
+
+Static checks against the decompressed stock 16.2.0 kernel, with offsets
+from the start of the ARM Image. The config enables CONFIG_WAKELOCK,
+CONFIG_USER_WAKELOCK, CONFIG_EARLYSUSPEND and CONFIG_FB_EARLYSUSPEND.
+
+- At 0x09d580, state_store maps `mem` to 3 and `on` to 0. It calls
+  request_suspend_state (0x09fb90) and returns the write length.
+  The sleep request queues early_suspend, which runs the handlers, syncs
+  and releases the main lock. The suspend worker (0x09f08c) checks for
+  outstanding locks before pm_suspend. The wake request takes the main
+  lock and queues late_resume. Other locks can still defer sleep.
+- stop_drawing_early_suspend (0x09fff4) waits up to 100 ticks, one second.
+  Reading wait_for_fb_wake (0x09feb0) acknowledges the stop and blocks
+  until start_drawing_late_resume (0x09fe40) permits drawing. It cannot
+  replace the Power and cover listeners that request `on`.
+- mxc_epdc_fb_suspend (0x23c55c) flushes updates and can refuse suspend
+  while the panel is powered. mxc_epdc_fb_resume (0x239f68) restores the
+  panel hardware during device resume. cyttsp5_core_suspend (0x319344)
+  tests wake eligibility before arming gesture wake. The ineligible path
+  in cyttsp5_core_resume (0x319158) still reaches cyttsp5_core_wake.
+- Keep state-extended at its stock 0. gpio_keys_suspend (0x2f8490) can
+  free non-Power IRQs when it is set. The TLE4913 Hall driver (0x2f9894)
+  can emit either cover key or EV_SW/SW_LID, depending on board settings.
+  The Ricoh PMIC/RTC wake source stays enabled.
+
+These paths establish driver behavior in the binary. Actual wake events,
+panel quality, touch recovery and standby drain require hardware tests.
+
 ## Boot status LED
 
 The stock 16.2.0 kernel exposes `/sys/devices/platform/pmic_light.1/lit`.
@@ -129,6 +158,10 @@ The path below comes from the stock 16.2.0 update file, and a separate
 | SHA-256 | `706ff82f99e6fbe9799a10486cacaa81ecef9487f18a8acaa1a0fbd57589f416` |
 
 The module makes two interfaces, `wlan0` and `p2p0`, and only speaks nl80211.
+Its cleanup unregisters the SDIO and Android platform drivers. The platform
+remove callback calls wifi_set_power(0, 0). The stock board callback routes
+this to ntx_wifi_power_ctrl, which can disable the card when the shared
+power rail is free.
 
 ## USB gadget and storage
 

@@ -312,6 +312,42 @@ class ImageTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("dash"), "requires dash")
+class DhcpEventTest(unittest.TestCase):
+    def test_only_one_clock_sync_and_only_success_writes_the_rtc(self):
+        helper = (SCRIPTS.parent / "initramfs/dhcp-event").read_text()
+        helper = helper.replace("/tmp/ntp-sync", "./ntp-sync").replace("/etc/resolv.conf", "./dns")
+        stubs = """
+PATH=./no-commands
+mkdir() { command -p mkdir "$@"; }
+rmdir() { command -p rmdir "$@"; }
+interface=wlan0 ip=192.0.2.1 router= dns=192.0.2.2
+ifconfig() { :; }
+timeout() { echo "$*" >>calls; [ ! -e failed ]; }
+hwclock() { echo "hwclock $*" >>calls; }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "helper").write_bytes((stubs + helper + "\nwait\n").encode())
+
+            def run(action):
+                subprocess.run(["dash", "helper", action], cwd=root, timeout=10, check=True)
+
+            lock = root / "ntp-sync"
+            lock.mkdir()
+            run("renew")
+            self.assertFalse((root / "calls").exists())
+            lock.rmdir()
+            (root / "failed").touch()
+            run("bound")
+            self.assertFalse(lock.exists())
+            (root / "failed").unlink()
+            run("renew")
+            self.assertFalse(lock.exists())
+            attempt = "15 ntpd -q -n -p pool.ntp.org"
+            self.assertEqual((root / "calls").read_text().splitlines(), [attempt, attempt, "hwclock -w"])
+
+
+@unittest.skipUnless(shutil.which("dash"), "requires dash")
 class SleepControlTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -390,6 +426,17 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
                 self.assertEqual(log.count("wpa_supplicant -B"), 1)
                 self.assertIn("wpa_cli -B -i wlan0 -a ./sbin/wifi-event", log)
                 self.assertFalse((self.root / "tmp/wifi-starting").exists())
+
+    def test_kx122_wake_is_restored_only_if_enabled(self):
+        wake = self.root / "sys/bus/i2c/devices/0-001e/power/wakeup"
+        wake.parent.mkdir(parents=True)
+        for initial in ("enabled", "disabled"):
+            wake.write_bytes(f"{initial}\n".encode())
+            self.control("sleep")
+            self.assertEqual(wake.read_text(), "disabled\n")
+            self.control("wake")
+            self.assertEqual(wake.read_text(), f"{initial}\n")
+            self.assertFalse((self.root / "tmp/restore-kx122-wake").exists())
 
     def test_reading_power_checks_governor_and_sensor_identity(self):
         cpu = self.root / "sys/devices/system/cpu"

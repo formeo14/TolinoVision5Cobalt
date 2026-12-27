@@ -3,6 +3,7 @@
 export PATH=/sbin:/bin
 COBALT=/mnt/onboard/.adds/cobalt
 TOUCH=/sys/bus/i2c/devices/1-0024/power/wakeup
+KX122=/sys/bus/i2c/devices/0-001e/power/wakeup
 USB=/sys/class/android_usb/android0/enable
 module=/lib/modules/8189fs.ko
 if [ -f /etc/permanent-boot ] && [ ! -L /etc/permanent-boot ]; then
@@ -179,6 +180,10 @@ request_sleep() {
 		: >/tmp/restore-touch-wake
 		echo disabled 2>/dev/null >"$TOUCH" || log "could not disable touch wake"
 	fi
+	if [ -r "$KX122" ] && [ "$(cat "$KX122" 2>/dev/null)" = enabled ]; then
+		: >/tmp/restore-kx122-wake
+		echo disabled 2>/dev/null >"$KX122" || true
+	fi
 	[ ! -e /tmp/stopping ] || return 1
 	sleep_status before
 	# A key/cover event queued during sync must reach kobod before the
@@ -205,6 +210,9 @@ wake() {
 			log "could not restore USB"
 			result=1
 		fi
+	fi
+	if [ -e /tmp/restore-kx122-wake ]; then
+		echo enabled 2>/dev/null >"$KX122" && rm -f /tmp/restore-kx122-wake
 	fi
 	if [ -e /tmp/restore-touch-wake ]; then
 		echo enabled >"$TOUCH" && rm -f /tmp/restore-touch-wake

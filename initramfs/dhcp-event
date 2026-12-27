@@ -9,5 +9,12 @@ bound | renew)
 	[ -z "$dns" ] || for server in $dns; do
 		echo "nameserver $server"
 	done >/etc/resolv.conf
+	# A renewal can arrive while an earlier lease is still syncing.
+	if mkdir /tmp/ntp-sync 2>/dev/null; then
+		(
+			trap 'rmdir /tmp/ntp-sync' EXIT
+			timeout 15 ntpd -q -n -p pool.ntp.org && hwclock -w
+		) </dev/null >/dev/null 2>&1 &
+	fi
 	;;
 esac

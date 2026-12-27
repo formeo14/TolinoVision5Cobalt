@@ -54,7 +54,7 @@ make_nodes() {
 		name=$(sed -n 's/^DEVNAME=//p' "$entry/uevent")
 		case $name in
 		null | zero | random | urandom | tty | console | ptmx) ;;
-		fb0 | input/event[0-9]* | watchdog) ;;
+		fb0 | input/event[0-9]* | rtc0 | watchdog) ;;
 		# The kernel's end of adb. adbd is no use without it.
 		android_adb) [ -x /sbin/adbd ] || continue ;;
 		mtp_usb) ;;

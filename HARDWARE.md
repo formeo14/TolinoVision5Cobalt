@@ -80,6 +80,19 @@ two-dot calibration on the first start.
 Also `MSC_RAW` (3) and switches 0 and 2. **Not measured:** which page button
 sends 191. The patch reads 191 as back and 192 as forward.
 
+## Boot status LED
+
+The stock 16.2.0 kernel exposes `/sys/devices/platform/pmic_light.1/lit`.
+Offsets here are bytes into the decompressed ARM kernel. The `lit_ctl`
+handler at `0x284e80` takes one command per write. Its table at `0x5ad3a8`
+maps `ch` to channel selection, `dc` to duty and `bp` to blink period.
+
+The boot thread at `0x59e04` toggles the GPIO through `0x59c24`. The duty
+handler at `0x5a090` clears the thread's run flag and sets its stop flag.
+Channel 4 calls that same GPIO routine. Init writes `ch 4`, `dc 0` and
+`bp 0` separately to stop blinking, release the LED and cancel the timer.
+This sequence comes from offline inspection and awaits a hardware test.
+
 ## Front light
 
 lm3630a at I²C 0-0036, all under `/sys/class/backlight/`.

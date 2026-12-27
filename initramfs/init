@@ -317,7 +317,19 @@ wifi_connect() {
 	log "wifi: wlan0 is ready"
 }
 
+# Stock 16.2.0 lit_ctl accepts one command per write. Channel 4 drives
+# the boot thread's status LED. Zero duty stops the thread and releases
+# the GPIO. Also cancel the channel's blink timer.
+stop_boot_led() {
+	led=/sys/devices/platform/pmic_light.1/lit
+	[ -w "$led" ] || return 0
+	if ! { echo 'ch 4' >"$led" && echo 'dc 0' >"$led" && echo 'bp 0' >"$led"; }; then
+		log "could not switch off the boot LED"
+	fi
+}
+
 start_cobalt() {
+	stop_boot_led
 	export COBALT_STANDALONE=1 COBALT_DEVICE=vision5
 	export KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION
 	run=1

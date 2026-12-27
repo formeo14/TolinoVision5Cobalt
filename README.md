@@ -181,17 +181,27 @@ requested level once the previous write finishes.
 
 A short Power press turns off the light and shows the sleep screen at once;
 apps save behind it. A second press restores the previous brightness and app.
-Holding Power for 2.5 seconds, awake or asleep, switches the reader off: the
-light goes out, the screen says **Powered off** while Power is still held,
-apps save, and `poweroff` unmounts the book partition. This has not run on a
-reader yet. Holding on for 8 to 10 seconds is the hardware's own reset, which
-saves nothing.
+Hold Power for 1.5 seconds to open **Sleep**, **Restart** and **Power off**.
+Tap outside the menu to return to the app. Restart and Power off save app
+state, switch the light off and refresh the whole screen to blank white
+before unmounting the book partition. Holding for 8 to 10 seconds still
+triggers the hardware reset, which saves nothing.
 
 Brightness and warmth are kept in `.adds/cobalt/state/vision5-light.txt` and
 set again at the next start.
 
 The RAM image keeps its wake lock, so the CPU and Wi-Fi can still use power
 and the automatic restart timer still runs. Kernel suspend remains unverified.
+
+### Comics in Panels
+
+Put CBZ files directly on the book partition, for example in
+`Books/Manga/Series`. Open Panels or return to it to refresh the list.
+Panels reads the original archives through the read-only library service.
+Hidden folders including `.adds` are skipped. Imported and Komga titles stay
+on the same shelf. Reading positions live in Panels' state and follow the
+file path, so moving a comic starts a new position. The reader supports
+archives up to 32 MiB.
 
 ## The shim
 

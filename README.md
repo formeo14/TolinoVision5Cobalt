@@ -1,6 +1,6 @@
 # Cobalt on the Tolino Vision 5
 
-Builds [Cobalt](https://github.com/BandarLabs/Cobalt) (commit `0f54a59`) for
+Builds [Cobalt](https://github.com/BandarLabs/Cobalt) 0.3.92 (commit `bfc6adc`) for
 the Tolino Vision 5 (E70K00) with the 3.0.35 kernel from stock firmware. Choose a temporary
 RAM test or a small permanent boot image with a separate system archive.
 Both default to Launcher, Settings, Books, Panels and App Store.

@@ -27,6 +27,7 @@ build:
       - out/busybox
       - out/cobalt-vision5-armv7.tar.gz
       - out/epdc_test
+      - out/kobo-doctor
       - out/make-ram-image.py
       - out/mkcpio.py
       - out/mtp_daemon

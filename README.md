@@ -20,6 +20,7 @@ marked.
 | `vision5-system-payload.tar.gz` | Cobalt, the five default apps, MTP, Wi-Fi tools and CA certificates |
 | `cobalt-vision5-armv7.tar.gz` | `kobod`, the launcher and all built-in apps, static ARMv7 |
 | `epdc_test` | static display, touch and key test |
+| `kobo-doctor` | standalone Cobalt diagnostics for ARMv7 |
 | `mtp_daemon` | static MTP responder, also in the payload and the RAM test image |
 | `mxcfb_shim.so` | `LD_PRELOAD` library that translates Nickel's display requests |
 | `wpa_supplicant`, `wpa_cli` | static, for WPA2 with a password and open networks |
@@ -201,6 +202,11 @@ MTP and ADB, disables USB, stops Wi-Fi, syncs storage, disables touch wake
 where supported and selects Netronix extended suspend before releasing
 the RAM test wake lock. Press Power or open the cover to resume. USB
 services restart and Wi-Fi reconnects in the background.
+
+With a working RTC alarm, the reader powers off after 48 hours asleep.
+Power or cover wake before the deadline cancels the alarm. To change the
+delay, set `VISION5_SLEEP_POWEROFF_SECS` in the environment of `kobod`.
+The default is `172800` seconds and `0` disables the alarm.
 
 The RAM test restart timer pauses in suspend. After an unplugged sleep, check
 `/tmp/ramtest.log` for a new `suspend: finish` number, a duration close to

@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import os
 import pathlib
 import re
 import shutil
@@ -364,6 +365,10 @@ class SleepControlTest(unittest.TestCase):
         self.extended.write_bytes(b"0\n")
         self.enable = self.root / "sys/class/android_usb/android0/enable"
         self.enable.parent.mkdir(parents=True)
+        rtc = self.root / "sys/class/rtc/rtc0"
+        rtc.mkdir(parents=True)
+        self.epoch = rtc / "since_epoch"
+        self.alarm = rtc / "wakealarm"
         # Run the real state machine against a private tree. No system
         # commands on PATH, only the file utilities and stubs below.
         helper = (SCRIPTS.parent / "initramfs/sleep-control").read_text()
@@ -376,7 +381,14 @@ class SleepControlTest(unittest.TestCase):
 mkdir() { command -p mkdir "$@"; }
 rmdir() { command -p rmdir "$@"; }
 rm() { command -p rm "$@"; }
-cat() { command -p cat "$@"; }
+cat() {
+    # Simulate the kernel thawing the sleep helper after the alarm.
+    if [ "$1" = ./sys/class/rtc/rtc0/since_epoch ] && [ -f resume-time ] &&
+        [ -f sys/power/state ] && [ "$(command -p cat sys/power/state)" = mem ]; then
+        command -p cat resume-time >"$1"
+    fi
+    command -p cat "$@"
+}
 grep() { command -p grep "$@"; }
 tail() { command -p tail "$@"; }
 dmesg() { cat dmesg; }
@@ -395,10 +407,80 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
 """
         (self.root / "helper").write_bytes((stubs + helper + '\nstatus=$?\nwait\nexit "$status"\n').encode())
 
-    def control(self, action, expected=0):
-        proc = subprocess.run(["dash", "helper", action], cwd=self.root, timeout=10,
+    def control(self, action, expected=0, delay=None):
+        env = os.environ.copy()
+        env.pop("VISION5_SLEEP_POWEROFF_SECS", None)
+        if delay is not None:
+            env["VISION5_SLEEP_POWEROFF_SECS"] = str(delay)
+        proc = subprocess.run(["dash", "helper", action], cwd=self.root, timeout=10, env=env,
                               capture_output=True, text=True)
         self.assertEqual(proc.returncode, expected, proc.stderr)
+
+    def prepare_rtc(self):
+        self.enable.write_bytes(b"1\n")
+        (self.root / "lib/modules/8189fs.ko").write_bytes(b"driver")
+        self.epoch.write_bytes(b"1800000000\n")
+        self.alarm.write_bytes(b"123\n")
+
+    def test_early_wake_cancels_the_two_day_alarm(self):
+        self.prepare_rtc()
+        self.control("sleep")
+        self.assertEqual(self.alarm.read_text(), "1800172800\n")
+        self.epoch.write_bytes(b"1800172794\n")
+        self.control("wake")
+        self.assertEqual(self.alarm.read_text(), "0\n")
+        self.assertEqual(self.enable.read_text(), "1\n")
+        self.assertIn("insmod", (self.root / "calls").read_text())
+        self.assertFalse((self.root / "tmp/sleeping").exists())
+
+    def assert_rtc_shutdown(self):
+        self.assertEqual(self.alarm.read_text(), "0\n")
+        self.assertEqual(self.extended.read_text(), "0\n")
+        self.assertEqual((self.power / "wake_lock").read_text(), "ramtest\n")
+        self.assertEqual((self.power / "state").read_text(), "on\n")
+        self.assertEqual(self.enable.read_text(), "0\n")
+        self.assertNotIn("insmod", (self.root / "calls").read_text())
+        self.assertTrue((self.root / "tmp/sleeping").exists())
+        self.assertIn("RTC auto-power-off", (self.root / "tmp/ramtest.log").read_text())
+
+    def test_alarm_wake_keeps_usb_services_and_wifi_stopped(self):
+        self.prepare_rtc()
+        self.control("sleep")
+        self.epoch.write_bytes(b"1800172795\n")
+        self.control("wake", expected=42)
+        self.assert_rtc_shutdown()
+
+    def test_alarm_fires_before_sleep_helper_returns(self):
+        self.prepare_rtc()
+        (self.root / "resume-time").write_bytes(b"1800000060\n")
+        self.control("sleep", expected=42, delay=60)
+        self.assert_rtc_shutdown()
+
+    def test_disabled_timer_leaves_the_rtc_alone(self):
+        self.prepare_rtc()
+        self.control("sleep", delay=0)
+        self.assertEqual(self.alarm.read_text(), "123\n")
+        self.epoch.write_bytes(b"1800172800\n")
+        self.control("wake", delay=0)
+        self.assertEqual(self.alarm.read_text(), "123\n")
+        self.assertEqual(self.enable.read_text(), "1\n")
+
+    def test_rtc_read_failure_cancels_poweroff_but_clears_the_alarm(self):
+        self.prepare_rtc()
+        self.control("sleep")
+        self.epoch.write_bytes(b"unavailable\n")
+        self.control("wake")
+        self.assertEqual(self.alarm.read_text(), "0\n")
+        self.assertEqual(self.enable.read_text(), "1\n")
+
+    def test_failed_alarm_write_never_claims_a_wake(self):
+        self.prepare_rtc()
+        self.alarm.unlink()
+        self.alarm.mkdir()
+        self.control("sleep")
+        self.epoch.write_bytes(b"1800172800\n")
+        self.control("wake")
+        self.assertEqual(self.enable.read_text(), "1\n")
 
     def test_sleep_wake_and_repeated_wake(self):
         for module in ("lib/modules/8189fs.ko", "mnt/onboard/.adds/cobalt/8189fs.ko"):
@@ -536,8 +618,11 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
 
     def test_failed_unlock_rolls_back_without_a_radio(self):
         self.enable.write_bytes(b"1\n")
+        self.epoch.write_bytes(b"1800000000\n")
+        self.alarm.write_bytes(b"123\n")
         (self.power / "wake_unlock").mkdir()
         self.control("sleep", expected=1)
+        self.assertEqual(self.alarm.read_text(), "0\n")
         self.assertEqual(self.extended.read_text(), "0\n")
         self.assertEqual((self.power / "state").read_text(), "on\n")
         self.assertEqual((self.power / "wake_lock").read_text(), "ramtest\n")
@@ -582,7 +667,7 @@ class ScriptTest(unittest.TestCase):
         self.assertTrue(release.lstrip().startswith(guard))
         files = re.findall(r"^ +out/(\S+)$", release, re.MULTILINE)
         self.assertEqual(set(files), {
-            "SHA256SUMS", "epdc_test", "make-ram-image.py", "mkcpio.py", "mtp_daemon",
+            "SHA256SUMS", "epdc_test", "kobo-doctor", "make-ram-image.py", "mkcpio.py", "mtp_daemon",
             "mxcfb_shim.so", "vision5-boot-initramfs.cpio.gz",
             "vision5-ramtest-initramfs.cpio.gz", "vision5-system-payload.tar.gz"})
         sums = (root / "scripts" / "build-all.sh").read_text().split("\nstep_sums() {\n")[1]

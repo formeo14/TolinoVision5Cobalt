@@ -288,7 +288,9 @@ start_cobalt() {
 		$COBALT/kobod --present $COBALT/kobo-launcher >>/tmp/cobalt.log 2>&1
 		result=$?
 		# Recover if the host died in the rest loop.
-		[ ! -e /tmp/sleeping ] || /sbin/sleep-control wake
+		if [ -e /tmp/sleeping ] && [ ! -e /tmp/stopping ]; then
+			/sbin/sleep-control wake
+		fi
 		log "cobalt: exit $result, see /tmp/cobalt.log"
 		run=$((run + 1))
 		sleep 3

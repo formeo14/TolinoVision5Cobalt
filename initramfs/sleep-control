@@ -5,6 +5,7 @@ COBALT=/mnt/onboard/.adds/cobalt
 TOUCH=/sys/bus/i2c/devices/1-0024/power/wakeup
 KX122=/sys/bus/i2c/devices/0-001e/power/wakeup
 EXTENDED=/sys/power/state-extended
+RTC=/sys/class/rtc/rtc0
 USB=/sys/class/android_usb/android0/enable
 module=/lib/modules/8189fs.ko
 if [ -f /etc/permanent-boot ] && [ ! -L /etc/permanent-boot ]; then
@@ -174,6 +175,38 @@ sleep_status() {
 	done </proc/wakelocks
 }
 
+rtc_now() {
+	now=$(cat "$RTC/since_epoch" 2>/dev/null) || return 1
+	case $now in
+		''|*[!0-9]*|0?*) return 1 ;;
+	esac
+}
+
+clear_alarm() {
+	echo 0 2>/dev/null >"$RTC/wakealarm" || { log "could not clear RTC wakealarm"; return 1; }
+}
+
+arm_poweroff() {
+	delay=${VISION5_SLEEP_POWEROFF_SECS:-172800}
+	case $delay in
+		0) return 0 ;;
+		*[!0-9]*|0?*) log "invalid RTC power-off delay"; return 0 ;;
+	esac
+	[ -w "$RTC/wakealarm" ] && rtc_now || return 0
+	target=$((now + delay))
+	[ "$target" -gt "$now" ] || return 0
+	clear_alarm || return 0
+	if ! echo "$target" 2>/dev/null >"$RTC/wakealarm"; then
+		log "could not arm RTC wakealarm"
+		return 0
+	fi
+	# Android queues mem. Share only a successfully armed deadline with
+	# kobod's rest loop and the separate wake invocation.
+	if ! echo "$target" >/tmp/sleeping; then
+		clear_alarm
+	fi
+}
+
 request_sleep() {
 	[ ! -e /tmp/stopping ] || return 1
 	: >/tmp/sleeping
@@ -193,6 +226,7 @@ request_sleep() {
 	# Select Netronix hibernation while ramtest still prevents suspend.
 	# KX122 checks this flag even when its wakeup attribute is disabled.
 	echo 1 >"$EXTENDED" || { log "could not set state-extended"; return 1; }
+	arm_poweroff
 	# A key/cover event queued during sync must reach kobod before the
 	# freezer can run. This extra lock expires automatically (nanoseconds).
 	echo 'vision5-transition 1000000000' >/sys/power/wake_lock || return 1
@@ -205,6 +239,15 @@ request_sleep() {
 	fi
 }
 
+wait_for_display() {
+	# PM has resumed the EPDC before thawing userspace. Wait only for
+	# Android's drawing permission, with a bound for a cancelled suspend.
+	if [ -r /sys/power/wait_for_fb_wake ]; then
+		timeout -s KILL 2 cat /sys/power/wait_for_fb_wake >/dev/null ||
+			log "timed out waiting for framebuffer wake"
+	fi
+}
+
 wake() {
 	result=0
 	echo ramtest >/sys/power/wake_lock || { log "could not acquire ramtest"; result=1; }
@@ -212,6 +255,17 @@ wake() {
 	# thaws. Clear the persistent flag before queuing Android late resume.
 	echo 0 >"$EXTENDED" || { log "could not clear state-extended"; result=1; }
 	echo on >/sys/power/state || { log "could not request late resume"; result=1; }
+	if [ -s /tmp/sleeping ] && read -r target </tmp/sleeping; then
+		rtc_now || now=
+		clear_alarm
+		if [ "$1" != cancel ] && [ -n "$now" ] && [ "$target" -gt 0 ] &&
+			[ "$now" -ge "$((target - 5))" ]; then
+			log "RTC auto-power-off: now=$now target=$target; leaving USB and Wi-Fi off"
+			# Keep /tmp/sleeping so init cannot restart MTP or ADB.
+			wait_for_display
+			return 42
+		fi
+	fi
 	[ ! -e /tmp/sleeping ] || sleep_status wake
 	if [ -e /tmp/restore-usb ] && [ ! -e /tmp/stopping ]; then
 		if [ "$(cat "$USB")" = 1 ] || echo 1 >"$USB"; then
@@ -231,18 +285,20 @@ wake() {
 		rm -f /tmp/sleeping
 		start_wifi wake
 	fi
-	# PM has resumed the EPDC before thawing userspace. Wait only for
-	# Android's drawing permission, with a bound for a cancelled suspend.
-	if [ -r /sys/power/wait_for_fb_wake ]; then
-		timeout -s KILL 2 cat /sys/power/wait_for_fb_wake >/dev/null ||
-			log "timed out waiting for framebuffer wake"
-	fi
+	wait_for_display
 	return "$result"
 }
 
 case $1 in
 boot) start_wifi boot ;;
-sleep) request_sleep || { wake; exit 1; } ;;
+sleep)
+	request_sleep || { wake cancel; exit 1; }
+	# Usually mem returns immediately. Also handle a suspend that
+	# completed before this process ran again.
+	if [ -s /tmp/sleeping ] && rtc_now && [ "$now" -ge "$target" ]; then
+		wake
+	fi
+	;;
 wake) wake ;;
 *) exit 2 ;;
 esac

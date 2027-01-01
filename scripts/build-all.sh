@@ -227,8 +227,10 @@ step_cobalt() {
 		cd "$COBALT"
 		export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=+vfp3,+d32,+neon"
 		cargo build --release --locked --target "$RUST_TARGET" --package kobod --features device-write
-		cargo build --release --locked --target "$RUST_TARGET" "${packages[@]}"
+		cargo build --release --locked --target "$RUST_TARGET" --package kobo-doctor "${packages[@]}"
 	)
+	"${CROSS}strip" -o "$OUT/kobo-doctor" "$binaries/kobo-doctor"
+	require_static "$OUT/kobo-doctor"
 	mkdir -p "$OUT/cobalt/bin"
 	for app in kobod "${apps[@]/#/kobo-}"; do
 		require_static "$binaries/$app"
@@ -310,7 +312,7 @@ step_sums() {
 	say "checksums"
 	(
 		cd "$OUT"
-		sha256sum epdc_test mtp_daemon mxcfb_shim.so busybox wpa_supplicant wpa_cli cobalt-vision5-armv7.tar.gz \
+		sha256sum epdc_test kobo-doctor mtp_daemon mxcfb_shim.so busybox wpa_supplicant wpa_cli cobalt-vision5-armv7.tar.gz \
 			vision5-boot-initramfs.cpio.gz vision5-ramtest-initramfs.cpio.gz \
 			vision5-system-payload.tar.gz make-ram-image.py mkcpio.py | tee SHA256SUMS
 	)

@@ -1547,7 +1547,7 @@ index 2663d5f..08a7b9a 100644
      let manifest = kobo_net::fetch(&beside.manifest, MANIFEST_LIMIT).map_err(metadata_error)?;
      let signature = kobo_net::fetch(&beside.signature, SIGNATURE_LIMIT).map_err(metadata_error)?;
 diff --git a/crates/kobod/src/device.rs b/crates/kobod/src/device.rs
-index 893c0fa..75a46e8 100644
+index 893c0fa..fc5d5f8 100644
 --- a/crates/kobod/src/device.rs
 +++ b/crates/kobod/src/device.rs
 @@ -35,7 +35,11 @@
@@ -1699,7 +1699,7 @@ index 893c0fa..75a46e8 100644
 +        let _ignored = fs::remove_dir_all(&state);
 +        let summary = outcome.unwrap_or_else(|error| format!("application ended: {error}"));
 +        return choice.start()
-+            .map(|()| format!("{summary}; typeface {typeface}; power menu {choice:?}"));
++            .map(|()| format!("{summary}; typeface {typeface}; shutdown {choice:?}"));
 +    }
      // A session closed within seconds of opening can still be inside the
      // recovery's settle window, so this may wait. It waits beating, and it has
@@ -2499,7 +2499,24 @@ index 893c0fa..75a46e8 100644
                              Some(None)
                          } else if free_to_sleep() {
                              None
-@@ -8077,6 +8429,9 @@ fn host_applications(
+@@ -8073,10 +8425,26 @@ fn host_applications(
+                                 match rested {
+                                     Rested::Woke(rested) => break Slept::Rested(rested),
+                                     Rested::Stopping => break Slept::Wanted(STOPPING),
++                                    Rested::PowerOff => {
++                                        return Ok(power_off::end_session(
++                                            power_off::Shutdown::SleepTimeout,
++                                            light,
++                                            display,
++                                            whole_screen,
++                                            &mut power,
++                                            &mut apps,
++                                            &mut awake_holds,
++                                            &events,
++                                            &visited,
++                                        ));
++                                    }
+                                     Rested::Free => {}
                                  }
                                  picture_up = true;
                              }
@@ -2509,7 +2526,7 @@ index 893c0fa..75a46e8 100644
                              let slept = sleep_here(
                                  kernel,
                                  display,
-@@ -8115,6 +8470,7 @@ fn host_applications(
+@@ -8115,6 +8483,7 @@ fn host_applications(
                          if touch.1.forget() {
                              say("forgot a touch from before the sleep");
                          }
@@ -2517,7 +2534,7 @@ index 893c0fa..75a46e8 100644
                          // Remove the sleeping image before the light comes back.
                          // This is outside the paint loop and the clock's alarm loop.
                          if clear_on_wake(&slept_here, display.profile()) {
-@@ -8199,6 +8555,7 @@ fn host_applications(
+@@ -8199,6 +8568,7 @@ fn host_applications(
                                  }
                              }
                              Slept::Rested(rested) => {
@@ -2525,7 +2542,7 @@ index 893c0fa..75a46e8 100644
                                  say(&format!("rested for {}", how_long(rested)));
                                  slept = true;
                                  wake_watch.woke(
-@@ -8256,8 +8613,8 @@ fn host_applications(
+@@ -8256,8 +8626,8 @@ fn host_applications(
                          // long as the reader lies there, a night of charging
                          // included, and the press that ends it is the owner
                          // back, so the session limit starts again from here.
@@ -2536,7 +2553,7 @@ index 893c0fa..75a46e8 100644
                          continue;
                      }
                      if let Err(why) = in_place {
-@@ -8290,7 +8647,7 @@ fn host_applications(
+@@ -8290,7 +8660,7 @@ fn host_applications(
                              "saved app work; returning power ownership to the reader",
                          ));
                      }
@@ -2545,7 +2562,7 @@ index 893c0fa..75a46e8 100644
                  }
              }
          }
-@@ -8648,6 +9005,19 @@ impl<'a> Dimmed<'a> {
+@@ -8648,6 +9018,19 @@ impl<'a> Dimmed<'a> {
              self.off = false;
          }
      }
@@ -2565,31 +2582,51 @@ index 893c0fa..75a46e8 100644
  }
  
  /// Why this reader cannot sleep here as it stands, where no amount of
-@@ -9079,7 +9449,22 @@ const REST_HOLD_LIMIT: usize = 4096;
+@@ -9062,5 +9445,7 @@ enum Rested {
+     /// The power button was pressed, after this long.
+     Woke(Duration),
++    /// The standalone RTC alarm ended this session.
++    PowerOff,
+     /// The reader can now sleep properly: the cable came out, or the hold
+     /// keeping it reachable ended, or the wait after a failed sleep is over.
+     Free,
+@@ -9079,7 +9464,34 @@ const REST_HOLD_LIMIT: usize = 4096;
  /// reachable.
  const REST_LOOK: Duration = Duration::from_secs(2);
 
 -/// Rests without the kernel: the sleeping picture, the light off, touch and
++#[derive(PartialEq, Eq)]
++enum SleepControl {
++    Done,
++    PowerOff,
++    Failed,
++}
++
++fn read_epoch(path: &str) -> Option<u64> {
++    fs::read_to_string(path).ok()?.trim().parse().ok()
++}
++
 +// Serialize the two requests, including rollback on a failed or timed-out
 +// sleep. The helper backgrounds radio startup and never waits for input.
-+fn sleep_control(action: &str) -> bool {
++fn sleep_control(action: &str) -> SleepControl {
 +    match Command::new("/bin/timeout")
 +        .args(["-s", "KILL", "6", "/sbin/sleep-control", action])
 +        .stdin(Stdio::null())
 +        .status()
 +    {
-+        Ok(status) if status.success() => return true,
++        Ok(status) if status.success() => return SleepControl::Done,
++        Ok(status) if status.code() == Some(42) => return SleepControl::PowerOff,
 +        Ok(status) => say(&format!("sleep-control {action} exited with {status}")),
 +        Err(error) => say(&format!("could not run sleep-control {action}: {error}")),
 +    }
-+    false
++    SleepControl::Failed
 +}
 +
 +/// Rests with the sleeping picture, the light off, touch and
  /// page buttons ignored, until the power button is pressed or the reader is
  /// free to sleep properly.
  ///
-@@ -9099,8 +9484,8 @@ const REST_LOOK: Duration = Duration::from_secs(2);
+@@ -9099,8 +9511,8 @@ const REST_LOOK: Duration = Duration::from_secs(2);
  /// The loop is paused, as it is while the kernel sleeps. What arrives for it
  /// meanwhile other than input is held and given back in order when the rest
  /// ends. The press that ends it is used up here, and so is its release, so
@@ -2600,7 +2637,7 @@ index 893c0fa..75a46e8 100644
  #[allow(
      clippy::too_many_arguments,
      reason = "each is a separate piece of hardware"
-@@ -9118,11 +9503,23 @@ fn rest_here(
+@@ -9118,11 +9530,32 @@ fn rest_here(
      wifi: Option<&kobo_hal::wifi::Wifi>,
      free: Option<Duration>,
  ) -> Rested {
@@ -2608,13 +2645,22 @@ index 893c0fa..75a46e8 100644
 +    light.off();
 +    let standalone = kobo_hal::standalone();
 +    let mut suspended = false;
++    let mut alarm = None;
 +    if standalone {
 +        if !picture_up && !paint_sleeping(display, whole_screen, true) {
 +            return Rested::Woke(Duration::ZERO);
 +        }
-+        suspended = sleep_control("sleep");
-+        if !suspended {
-+            sleep_control("wake");
++        match sleep_control("sleep") {
++            SleepControl::Done => {
++                suspended = true;
++                alarm = read_epoch("/tmp/sleeping");
++            }
++            SleepControl::PowerOff => return Rested::PowerOff,
++            SleepControl::Failed => {
++                if sleep_control("wake") == SleepControl::PowerOff {
++                    return Rested::PowerOff;
++                }
++            }
 +        }
 +    } else if !picture_up {
          clock.draw(display, whole_screen, wifi);
@@ -2627,7 +2673,7 @@ index 893c0fa..75a46e8 100644
      let started = Instant::now();
      let mut kept = Vec::new();
      // A task's result being ready is only a nudge to look, and one nudge is
-@@ -9133,13 +9530,23 @@ fn rest_here(
+@@ -9133,13 +9566,25 @@ fn rest_here(
      let mut looked = Instant::now();
      let ended = loop {
          watchdog.beat();
@@ -2641,7 +2687,9 @@ index 893c0fa..75a46e8 100644
 -                let until = Instant::now() + Duration::from_secs(2);
 +                // Take the lock on the press, before waiting for release.
 +                if suspended {
-+                    sleep_control("wake");
++                    if sleep_control("wake") == SleepControl::PowerOff {
++                        return Rested::PowerOff;
++                    }
 +                    suspended = false;
 +                }
 +                let until = Instant::now()
@@ -2653,7 +2701,7 @@ index 893c0fa..75a46e8 100644
                  while let Some(left) = until.checked_duration_since(Instant::now()) {
                      match events.recv_timeout(left) {
                          Ok(Event::Gpio(GpioEvent::Button {
-@@ -9154,6 +9561,8 @@ fn rest_here(
+@@ -9154,6 +9599,8 @@ fn rest_here(
                          Ok(other) => kept.push(other),
                      }
                  }
@@ -2662,8 +2710,15 @@ index 893c0fa..75a46e8 100644
                  break Rested::Woke(rested);
              }
              // A question from a computer is dropped with the input it
-@@ -9179,9 +9588,15 @@ fn rest_here(
-         if cover.opened() {
+@@ -9179,9 +9626,21 @@ fn rest_here(
++        // An RTC interrupt thaws us without a button or cover event.
++        // Ask the helper to take the wake lock and confirm the deadline
++        // before Android can suspend us again.
++        let alarm_due = alarm.is_some_and(|target| {
++            read_epoch("/sys/class/rtc/rtc0/since_epoch").is_some_and(|now| now >= target)
++        });
+-        if cover.opened() {
++        if alarm_due || cover.opened() {
              break Rested::Woke(started.elapsed());
          }
 -        clock.poll(display, whole_screen);
@@ -2680,19 +2735,19 @@ index 893c0fa..75a46e8 100644
              looked = Instant::now();
              if free.is_some_and(|after| started.elapsed() >= after) && free_to_sleep() {
                  break Rested::Free;
-@@ -9198,6 +9613,11 @@ fn rest_here(
+@@ -9198,6 +9657,11 @@ fn rest_here(
              }
          }
      };
 +    // Cover, shutdown, channel disconnect and queue overflow also leave
 +    // rest. Complete late resume before light.back() and the full repaint.
-+    if suspended {
-+        sleep_control("wake");
++    if suspended && sleep_control("wake") == SleepControl::PowerOff {
++        return Rested::PowerOff;
 +    }
      for event in kept {
          let _ = sender.send(event);
      }
-@@ -9216,13 +9636,13 @@ fn rest_here(
+@@ -9216,13 +9680,13 @@ fn rest_here(
  /// MediaTek-chip reader refuses to suspend while the panel is still powered.
  ///
  /// A fresh planner, as for the restart notice, so the whole panel is drawn
@@ -2709,7 +2764,7 @@ index 893c0fa..75a46e8 100644
      let surface = sleeping_picture(
          whole_screen,
          display.colour().is_some(),
-@@ -9233,11 +9653,13 @@ fn paint_sleeping(display: &DisplaySession, whole_screen: Rect, scheduled: bool)
+@@ -9233,11 +9697,13 @@ fn paint_sleeping(display: &DisplaySession, whole_screen: Rect, scheduled: bool)
          Painter::new(surface.width, surface.height).paint(display, whole_screen, &surface)
      {
          trace(&format!("the sleeping picture was not shown: {why}"));
@@ -2724,7 +2779,7 @@ index 893c0fa..75a46e8 100644
  }
 
  /// The sleeping picture for a panel of `whole_screen`, with the battery's
-@@ -9648,6 +10070,25 @@ fn end_for_battery(
+@@ -9648,6 +10114,25 @@ fn end_for_battery(
      generation: u64,
      visited: &[String],
      percent: u8,
@@ -2750,7 +2805,7 @@ index 893c0fa..75a46e8 100644
  ) -> String {
      let mut visited = visited.to_vec();
      let deadline = Instant::now() + BATTERY_SAVE_GRACE;
-@@ -9657,11 +10098,7 @@ fn end_for_battery(
+@@ -9657,11 +10142,7 @@ fn end_for_battery(
          visited.push(format!("{} closed after {} screens", app.name, app.painted));
          stop_hosted(app);
      }
@@ -2763,7 +2818,7 @@ index 893c0fa..75a46e8 100644
  }
  
  /// Asks every application to save, and serves what they ask of their own
-@@ -9814,6 +10251,7 @@ fn switch_to(
+@@ -9814,6 +10295,7 @@ fn switch_to(
      // done its work or been overtaken. If it was drawn, it is what the
      // surface holds, and the picture of the application under it was taken
      // when it was drawn over.
@@ -2771,7 +2826,7 @@ index 893c0fa..75a46e8 100644
      let covered = status.switcher.take().is_some_and(|open| open.drawn());
      if let Some(previous) = index_of(apps, front) {
          if !covered {
-@@ -10313,13 +10751,13 @@ fn open_document(apps: &mut [Hosted], id: u64, document: String) -> Result<(), S
+@@ -10313,13 +10795,13 @@ fn open_document(apps: &mut [Hosted], id: u64, document: String) -> Result<(), S
  fn system_request_allowed(app: &str, request: &kobo_protocol::DeviceRequest) -> bool {
      match request {
          kobo_protocol::DeviceRequest::Update { .. }
@@ -2788,7 +2843,7 @@ index 893c0fa..75a46e8 100644
          // The launcher reads the cache for its Store badge and offers
          // installs during welcome. It may not remove anything or link.
          kobo_protocol::DeviceRequest::ListInstalledApps
-@@ -10698,6 +11136,22 @@ fn start_application(
+@@ -10698,6 +11180,22 @@ fn start_application(
          &child_socket,
          reader_offset_minutes(),
      );
@@ -2811,7 +2866,7 @@ index 893c0fa..75a46e8 100644
      // Settings shows the reader's Wi-Fi address, which an owner needs for
      // `--device` and for their router's client list. Applications cannot open
      // sockets, so the runtime looks it up for Settings and for nothing else:
-@@ -12283,6 +12737,11 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
+@@ -12283,6 +12781,11 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
  /// important the caller believes the frame to be.
  struct Painter {
      frames: FramePlanner,
@@ -2823,7 +2878,7 @@ index 893c0fa..75a46e8 100644
      /// Whether the next paint cleans what it repaints. See
      /// [`FramePlanner::plan_clean`].
      clean_next: bool,
-@@ -12293,6 +12752,9 @@ impl Painter {
+@@ -12293,6 +12796,9 @@ impl Painter {
          Self {
              frames: FramePlanner::new(width, height),
              clean_next: false,
@@ -2833,7 +2888,7 @@ index 893c0fa..75a46e8 100644
          }
      }
  
-@@ -12303,6 +12765,7 @@ impl Painter {
+@@ -12303,6 +12809,7 @@ impl Painter {
      /// longer there, the next paint would only redraw what changed and leave
      /// the rest of the picture showing through.
      fn forget(&mut self) {
@@ -2841,7 +2896,7 @@ index 893c0fa..75a46e8 100644
          self.frames.invalidate();
      }
  
-@@ -12322,6 +12785,14 @@ impl Painter {
+@@ -12322,6 +12829,14 @@ impl Painter {
          whole_screen: Rect,
          surface: &Surface,
      ) -> Result<(), String> {
@@ -2856,7 +2911,7 @@ index 893c0fa..75a46e8 100644
          let planned = if std::mem::take(&mut self.clean_next) {
              self.frames.plan_clean(surface)
          } else {
-@@ -12342,6 +12813,12 @@ impl Painter {
+@@ -12342,6 +12857,12 @@ impl Painter {
          surface: &Surface,
          damage: kobo_ui::Rect,
      ) -> Result<(), String> {
@@ -2869,7 +2924,7 @@ index 893c0fa..75a46e8 100644
          let Some(transition) = self.frames.plan_damage(surface, damage, PanelWaveform::Du) else {
              return Ok(());
          };
-@@ -12499,6 +12976,15 @@ impl TouchSink {
+@@ -12499,6 +13020,15 @@ impl TouchSink {
      /// Same policy as taps: between applications a press is dropped, not
      /// queued for whatever comes up next.
      fn send_gpio(&self, event: GpioEvent) {
@@ -3085,10 +3140,10 @@ index 0000000..4653cb9
 +}
 diff --git a/crates/kobod/src/device/power_off.rs b/crates/kobod/src/device/power_off.rs
 new file mode 100644
-index 0000000..e812624
+index 0000000..97babff
 --- /dev/null
 +++ b/crates/kobod/src/device/power_off.rs
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,160 @@
 +//! Standalone Power key timing and system hand-off.
 +use super::{apply_power_effect, end_after_saving, light_memory, say, trace, Dimmed, Event, Hosted, Painter};
 +use kobo_hal::display::DisplaySession;
@@ -3107,6 +3162,7 @@ index 0000000..e812624
 +pub(super) enum Shutdown {
 +    Restart,
 +    PowerOff,
++    SleepTimeout,
 +}
 +
 +#[derive(Clone, Copy)]
@@ -3167,7 +3223,11 @@ index 0000000..e812624
 +    events: &Receiver<Event>,
 +    visited: &[String],
 +) -> String {
-+    say("ending the session from the power menu");
++    let reason = match choice {
++        Shutdown::SleepTimeout => "the RTC sleep deadline was reached",
++        _ => "the owner chose the power menu",
++    };
++    say(reason);
 +    let _ = CHOSEN.set(choice);
 +    if let (Some(lamp), Some(level)) = (light.frontlight, light.level) {
 +        light_memory::keep(lamp, display.profile().warmth, level);
@@ -3181,7 +3241,7 @@ index 0000000..e812624
 +        events,
 +        power.generation().saturating_add(1),
 +        visited,
-+        "the owner chose the power menu",
++        reason,
 +    );
 +    light.stay_off();
 +    if let Err(error) = blank(display, whole_screen) {
@@ -3194,7 +3254,7 @@ index 0000000..e812624
 +    pub(super) fn start(self) -> Result<(), String> {
 +        let command = match self {
 +            Self::Restart => "/sbin/reboot",
-+            Self::PowerOff => "/sbin/poweroff",
++            Self::PowerOff | Self::SleepTimeout => "/sbin/poweroff",
 +        };
 +        Command::new(command)
 +            .stdin(Stdio::null())
@@ -4274,10 +4334,36 @@ index 0000000..9598db6
 +    assert_eq!(full.target(Hit::Slide(Control::Warmth, 30)), full);
 +}
 diff --git a/crates/kobod/src/device/sleep_tests.rs b/crates/kobod/src/device/sleep_tests.rs
-index 8f63c71..2e294a8 100644
+index 8f63c71..f6ecd49 100644
 --- a/crates/kobod/src/device/sleep_tests.rs
 +++ b/crates/kobod/src/device/sleep_tests.rs
-@@ -272,3 +272,104 @@ fn only_returning_from_a_clara_bw_wallpaper_gets_a_clear() {
+@@ -108,7 +108,7 @@ fn reading_the_card_is_done_beside_the_loop_and_is_not_counted_as_waiting_on_the_network() {
+     };
+     for request in [DeviceRequest::ListLibrary, lookup] {
+         assert_eq!(Beside::of(&request), Beside::Card);
+-        let work = super::answered_later(&request, UpdateChannel::Stable).expect("work");
++        let work = super::answered_later("books", &request, UpdateChannel::Stable).expect("work");
+         // This computer has no card and no dictionaries, and is told so in
+         // the same words the services would use.
+         let (answer, refreshed, stop) = work();
+@@ -126,8 +126,14 @@ fn reading_the_card_is_done_beside_the_loop_and_is_not_counted_as_waiting_on_the_network() {
+     }
+     assert_eq!(Beside::of(&DeviceRequest::ReadAppLink), Beside::Network);
+     assert_eq!(Beside::of(&DeviceRequest::ReadAppCatalog), Beside::Card);
+-    assert!(super::answered_later(&DeviceRequest::ReadAppCatalog, UpdateChannel::Stable).is_some());
++    assert!(
++        super::answered_later("store", &DeviceRequest::ReadAppCatalog, UpdateChannel::Stable)
++            .is_some()
++    );
+     // Its answers have to be the state as it is when they are asked for.
+-    assert!(super::answered_later(&DeviceRequest::ListAudio, UpdateChannel::Stable).is_none());
++    assert!(
++        super::answered_later("audiobook", &DeviceRequest::ListAudio, UpdateChannel::Stable)
++            .is_none()
++    );
+ }
+
+@@ -272,3 +278,104 @@ fn only_returning_from_a_clara_bw_wallpaper_gets_a_clear() {
          assert!(!clear_on_wake(&other, &CLARA_BW_391));
      }
  }

@@ -360,6 +360,8 @@ class SleepControlTest(unittest.TestCase):
         self.touch.parent.mkdir(parents=True)
         self.touch.write_bytes(b"enabled\n")
         self.power = self.root / "sys/power"
+        self.extended = self.power / "state-extended"
+        self.extended.write_bytes(b"0\n")
         self.enable = self.root / "sys/class/android_usb/android0/enable"
         self.enable.parent.mkdir(parents=True)
         # Run the real state machine against a private tree. No system
@@ -408,6 +410,7 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
                 calls = self.root / "calls"
                 calls.write_bytes(b"")
                 self.control("sleep")
+                self.assertEqual(self.extended.read_text(), "1\n")
                 self.assertEqual((self.power / "state").read_text(), "mem\n")
                 self.assertEqual((self.power / "wake_unlock").read_text(), "ramtest\n")
                 self.assertEqual(self.touch.read_text(), "disabled\n")
@@ -415,6 +418,7 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
                     "wpa_cli -i wlan0 disconnect", "killall wpa_cli wpa_supplicant udhcpc",
                     "ifconfig wlan0 down", "rmmod 8189fs", "sync"])
                 self.control("wake")
+                self.assertEqual(self.extended.read_text(), "0\n")
                 self.control("wake")
                 self.assertEqual((self.power / "wake_lock").read_text(), "ramtest\n")
                 self.assertEqual((self.power / "state").read_text(), "on\n")
@@ -493,11 +497,17 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
         dmesg = self.root / "dmesg"
         dmesg.write_bytes(b"suspend: finish 4 suspend after:0.020 seconds...\n")
         self.control("sleep")
-        dmesg.write_bytes(b"suspend: finish 5 suspend after:3600.123 seconds...\n"
+        dmesg.write_bytes(b"PMU: ricoh61x_battery_suspend : fl_current(0), slp_state(1), "
+                          b"sus_current(3800), hiber_current(700)\n"
+                          b"PMU: calc_soc_by_currentMethod Hibernate(S/W) hiber_current(700), cc_delta(-1)\n"
+                          b"PMU : calc_soc_by_currentMethod : slp_state is 1, soc is 9300\n"
+                          b"suspend: finish 5 suspend after:3600.123 seconds...\n"
                           b"suspend: exit suspend, ret = 0 (UTC)\n")
         self.control("wake")
         log = (self.root / "tmp/ramtest.log").read_text()
         self.assertIn("finish 4 suspend", log)
+        self.assertIn("slp_state(1), sus_current(3800), hiber_current(700)", log)
+        self.assertIn("Hibernate(S/W) hiber_current(700)", log)
         self.assertIn("finish 5 suspend after:3600.123", log)
         self.assertIn("ret = 0", log)
         self.assertIn('wake: "gadget" active for 14000000000000 ns', log)
@@ -514,10 +524,21 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
             "sync", "cat ./sys/power/wait_for_fb_sleep ./sys/power/wait_for_fb_wake",
             "cat ./sys/power/wait_for_fb_wake"])
 
+    def test_failed_extended_mode_keeps_lock_and_restores_devices(self):
+        self.extended.unlink()
+        self.extended.mkdir()
+        self.control("sleep", expected=1)
+        self.assertFalse((self.power / "wake_unlock").exists())
+        self.assertEqual((self.power / "state").read_text(), "on\n")
+        self.assertEqual(self.touch.read_text(), "enabled\n")
+        self.assertFalse((self.root / "tmp/sleeping").exists())
+        self.assertIn("could not set state-extended", (self.root / "tmp/ramtest.log").read_text())
+
     def test_failed_unlock_rolls_back_without_a_radio(self):
         self.enable.write_bytes(b"1\n")
         (self.power / "wake_unlock").mkdir()
         self.control("sleep", expected=1)
+        self.assertEqual(self.extended.read_text(), "0\n")
         self.assertEqual((self.power / "state").read_text(), "on\n")
         self.assertEqual((self.power / "wake_lock").read_text(), "ramtest\n")
         self.assertEqual(self.touch.read_text(), "enabled\n")

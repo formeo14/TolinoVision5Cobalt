@@ -101,9 +101,24 @@ CONFIG_USER_WAKELOCK, CONFIG_EARLYSUSPEND and CONFIG_FB_EARLYSUSPEND.
   panel hardware during device resume. cyttsp5_core_suspend (0x319344)
   tests wake eligibility before arming gesture wake. The ineligible path
   in cyttsp5_core_resume (0x319158) still reaches cyttsp5_core_wake.
-- Keep state-extended at its stock 0. gpio_keys_suspend (0x2f8490) can
-  free non-Power IRQs when it is set. The TLE4913 Hall driver (0x2f9894)
-  can emit either cover key or EV_SW/SW_LID, depending on board settings.
+- state_extended_store (0x09d174) sets gSleep_Mode_Suspend at 0xc07b67e8
+  for a leading ASCII `1`. Every other first byte clears it. Stock
+  libpowerex.so writes `1` and `0` in setPowerStateEx. The flag persists
+  across device resume. Set it before releasing `ramtest` and clear it
+  after reacquiring the lock, before requesting `on`. The CYTTSP5 sleep
+  and wake paths (0x314d70 and 0x318fa8) use it to power down the device
+  and restore its IRQ. SY7636 and the board GPIO code manage panel power.
+- gpio_keys_suspend (0x2f8490) still arms KEY_POWER and can free page
+  button IRQs. The separate TLE4913 Hall driver registers GPIO 119 for
+  both edges with wake enabled on this board (0x2f9938, 0x2f9508).
+  gpiofn_suspend (0x2f9778) leaves it armed. kx122_suspend (0x3252cc)
+  normally arms IRQ 347 regardless of the wakeup or streaming settings.
+  Extended suspend frees it and kx122_resume (0x3251f0) requests it again.
+- ricoh_suspend_state_sync (0x05b3a4) copies the flag into slp_state.
+  PCB 0x57 selects 3800 and 700 microamps (0x05b728). The hibernation
+  branch of calc_soc_by_currentMethod (0x580214) uses the latter to
+  estimate charge loss. Neither value measures standby current. The
+  battery driver stops timers during suspend and queues work on resume.
   The Ricoh PMIC/RTC wake source stays enabled.
 
 The Android composite gadget initializes the `gadget` lock at 0x01bd20.
@@ -191,8 +206,10 @@ The path below comes from the stock 16.2.0 update file, and a separate
 The module makes two interfaces, `wlan0` and `p2p0`, and only speaks nl80211.
 Its cleanup unregisters the SDIO and Android platform drivers. The platform
 remove callback calls wifi_set_power(0, 0). The stock board callback routes
-this to ntx_wifi_power_ctrl, which can disable the card when the shared
-power rail is free.
+this to ntx_wifi_power_ctrl, which clears the Wi-Fi bit and calls
+wifi_card_disable when the shared power mask reaches zero. This drives
+set_wifi_3v3(0) and disables the SDIO pins. Extended suspend also bypasses
+the SDHCI host's skip path. It does not force the shared rail off.
 
 The stock module's integer defaults for `rtw_power_mgnt`, `rtw_ips_mode`,
 `rtw_smart_ps` and `rtw_low_power` are 2, 1, 2 and 0. The firmware command

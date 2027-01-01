@@ -198,15 +198,20 @@ Both boot images request suspend-to-RAM after the apps save and the panel
 finishes refreshing. Closing a sleep cover also requests sleep. A missed
 save deadline cancels sleep. Finish USB transfers first. The helper closes
 MTP and ADB, disables USB, stops Wi-Fi, syncs storage, disables touch wake
-where supported and releases the RAM test wake lock. Press Power or open the
-cover to resume. USB services restart and Wi-Fi reconnects in the background.
+where supported and selects Netronix extended suspend before releasing
+the RAM test wake lock. Press Power or open the cover to resume. USB
+services restart and Wi-Fi reconnects in the background.
 
 The RAM test restart timer pauses in suspend. After an unplugged sleep, check
 `/tmp/ramtest.log` for a new `suspend: finish` number, a duration close to
 the sleep interval and `exit suspend, ret = 0`. An unchanged number can mean
-a blocked request. The log also lists active locks just before the request
-and on wake. The reader deliberately holds `ramtest` at both sampling points.
-See `/tmp/wifi.log` for radio startup.
+a blocked request. Look for `slp_state(1)` in the new attempt. The fuel
+gauge may also log `Hibernate(S/W) hiber_current(700)` when it estimates
+charge loss. The 700 microamp figure is a software estimate.
+
+The log lists active locks just before the request and on wake. The reader
+deliberately holds `ramtest` at both sampling points. See `/tmp/wifi.log`
+for radio startup.
 Suspend, wake and battery life still need verification on the reader.
 
 ### Comics in Panels

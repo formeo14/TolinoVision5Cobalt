@@ -4,6 +4,7 @@ export PATH=/sbin:/bin
 COBALT=/mnt/onboard/.adds/cobalt
 TOUCH=/sys/bus/i2c/devices/1-0024/power/wakeup
 KX122=/sys/bus/i2c/devices/0-001e/power/wakeup
+EXTENDED=/sys/power/state-extended
 USB=/sys/class/android_usb/android0/enable
 module=/lib/modules/8189fs.ko
 if [ -f /etc/permanent-boot ] && [ ! -L /etc/permanent-boot ]; then
@@ -159,9 +160,12 @@ stop_usb() {
 sleep_status() {
 	# Stock 3.0.35 numbers PM attempts. Compare before/after to avoid
 	# mistaking a previous suspend for this one. Only ret = 0 succeeded.
-	[ -r /proc/wakelocks ] || return 0
 	log "$1: last suspend messages"
-	dmesg -s 131072 | grep -E 'suspend: (finish |exit suspend, ret = )' | tail -n 2 >>/tmp/ramtest.log
+	# Include both notifier finishes, Ricoh's mode and charge estimates,
+	# and the suspend result. Short attempts may lack a charge estimate.
+	dmesg -s 131072 | grep -E 'suspend: (finish |exit suspend, ret = )|slp_state|sus_current|hiber_current' |
+		tail -n 6 >>/tmp/ramtest.log
+	[ -r /proc/wakelocks ] || return 0
 	while read -r name _ _ _ active _; do
 		case $active in
 			''|0|active_since) continue ;;
@@ -186,6 +190,9 @@ request_sleep() {
 	fi
 	[ ! -e /tmp/stopping ] || return 1
 	sleep_status before
+	# Select Netronix hibernation while ramtest still prevents suspend.
+	# KX122 checks this flag even when its wakeup attribute is disabled.
+	echo 1 >"$EXTENDED" || { log "could not set state-extended"; return 1; }
 	# A key/cover event queued during sync must reach kobod before the
 	# freezer can run. This extra lock expires automatically (nanoseconds).
 	echo 'vision5-transition 1000000000' >/sys/power/wake_lock || return 1
@@ -201,6 +208,9 @@ request_sleep() {
 wake() {
 	result=0
 	echo ramtest >/sys/power/wake_lock || { log "could not acquire ramtest"; result=1; }
+	# Device resume (including touch IRQ setup) runs before userspace
+	# thaws. Clear the persistent flag before queuing Android late resume.
+	echo 0 >"$EXTENDED" || { log "could not clear state-extended"; result=1; }
 	echo on >/sys/power/state || { log "could not request late resume"; result=1; }
 	[ ! -e /tmp/sleeping ] || sleep_status wake
 	if [ -e /tmp/restore-usb ] && [ ! -e /tmp/stopping ]; then

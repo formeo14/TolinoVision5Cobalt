@@ -2,7 +2,7 @@
 """Combine the stock kernel with a RAM test or permanent boot initramfs.
 
 Runs on the owner's computer, because the stock boot image, its adbd and the
-Wi-Fi module are Rakuten's and cannot be published. Bound the USB resume lock
+Wi-Fi module are Rakuten's and cannot be published. Apply the USB sleep fixes
 only on the verified 16.2.0 kernel. Nothing here talks to a device.
 """
 import argparse
@@ -192,15 +192,22 @@ def fit_gzip(data, size):
     return result
 
 
-def fix_gadget_lock(kernel):
-    # android_disconnect never releases android_resume's permanent lock.
-    # Use android_suspend's 50-jiffy timeout on resume too. While awake,
-    # /init already holds ramtest for the entire session.
+def fix_usb_sleep(kernel):
     start = 0x4874
     member = zlib.decompressobj(31)
     image = bytearray(member.decompress(kernel[start:]))
     if not member.eof or hashlib.sha256(image).hexdigest() != IMAGE_16_2_0:
         sys.exit("unexpected decompressed 16.2.0 kernel")
+    # fsl_udc_probe requires OTG. Disconnect can leave usb_state at
+    # ADDRESS, so test OTGSC.BSV after ID before trusting that state.
+    # Reuse r4 (still 0xc07ee930) instead of loading the same base into
+    # r3. The stock bne now requires both ID and a valid session.
+    struct.pack_into("<2I", image, 0x2D8E14,
+                     0x13130B02,  # tstne r3, #0x800
+                     0x15943004)  # ldrne r3, [r4, #4]  (UDC)
+    # android_disconnect never releases android_resume's permanent lock.
+    # Use android_suspend's 50-jiffy timeout on resume too. While awake,
+    # /init already holds ramtest for the entire session.
     # ARM android_resume. Preserve the gadget argument on the stack in
     # place of r4. Keep the literal and tail branch to composite_resume.
     struct.pack_into("<6I", image, 0x2E1DB0,
@@ -262,8 +269,9 @@ def build(stock, initramfs, adbd=None, allow_unknown_stock=False, wifi_module=No
     ramdisk = pathlib.Path(initramfs).read_bytes()
     manages_sleep = check_initramfs(ramdisk, initramfs)
     if known and manages_sleep:
-        kernel = fix_gadget_lock(kernel)
+        kernel = fix_usb_sleep(kernel)
         print("USB resume lock: limited to 500 ms")
+        print("USB suspend: require a valid VBUS session for the UDC busy check")
     added = additions(adbd, wifi_module, storage, permanent)
     if added:
         # The kernel unpacks archives placed one after the other.

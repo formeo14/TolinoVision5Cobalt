@@ -149,26 +149,32 @@ class ImageTest(unittest.TestCase):
                 regular("init", b"test"), ("sbin", stat.S_IFDIR | 0o755, b"", (0, 0)),
                 regular("sbin/sleep-control", b"helper")]))
             patched = b"patched".ljust(len(KERNEL), b"\0")
-            with mock.patch.object(ram, "fix_gadget_lock", return_value=patched) as fix:
+            with mock.patch.object(ram, "fix_usb_sleep", return_value=patched) as fix:
                 with contextlib.redirect_stdout(io.StringIO()):
                     out = self.write("out.img", ram.build(self.stock, managed))
                 fix.assert_called_once_with(KERNEL)
                 self.assertEqual(ram.read_image(out)[1], patched)
 
-    def test_gadget_fix_preserves_zimage_layout_and_only_changes_resume(self):
+    def test_usb_fixes_preserve_zimage_layout_and_busy_range(self):
+        guard = 0x2D8E14
+        stock = bytes.fromhex("010c13e3 74319f15 04309315 f1ffff1a")
         start = 0x2E1DB0
         code = bytes.fromhex("10402de90040a0e10c009fe576f4f6eb0400a0e11040bde8adebffea98ec7ec0")
-        image = bytes(start) + code + b"tail"
+        image = (bytes(guard-4) + stock).ljust(start, b"\0") + code + b"tail"
         prefix, suffix = bytes(0x4874), b"relocations"
         kernel = prefix + gzip.compress(image, compresslevel=1) + suffix
         with self.assertRaisesRegex(SystemExit, "unexpected decompressed"):
-            ram.fix_gadget_lock(kernel)
+            ram.fix_usb_sleep(kernel)
         with mock.patch.object(ram, "IMAGE_16_2_0", hashlib.sha256(image).hexdigest()):
-            fixed = ram.fix_gadget_lock(kernel)
+            fixed = ram.fix_usb_sleep(kernel)
         self.assertEqual(len(fixed), len(kernel))
         self.assertTrue(fixed.startswith(prefix) and fixed.endswith(suffix))
         patched = gzip.decompress(fixed[len(prefix):-len(suffix)])
-        self.assertEqual(patched[:start], image[:start])
+        # TST ID, TSTNE BSV, LDRNE UDC, BNE to the stock busy check.
+        self.assertEqual(patched[:guard], image[:guard])
+        self.assertEqual(struct.unpack_from("<4I", patched, guard-4),
+                         (0xE3130C01, 0x13130B02, 0x15943004, 0x1AFFFFF1))
+        self.assertEqual(patched[guard+8:start], image[guard+8:start])
         self.assertEqual(patched[start+24:], image[start+24:])
         push, timeout, load, call, nop, pop = struct.unpack_from("<6I", patched, start)
         self.assertEqual((push, timeout, load, nop, pop),
@@ -570,6 +576,14 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
         self.assertEqual(self.enable.read_text(), "1\n")
         self.assertFalse((self.power / "wake_unlock").exists())
         self.assertFalse((self.root / "tmp/sleeping").exists())
+        # kobod also runs wake after a failed or timed-out sleep. An
+        # already rolled-back request must be safe to wake and try again.
+        self.control("wake")
+        (self.root / "busy-mtp_daemon").unlink()
+        self.control("sleep")
+        self.assertEqual((self.power / "state").read_text(), "mem\n")
+        self.control("wake")
+        self.assertEqual(self.enable.read_text(), "1\n")
 
     def test_wake_log_distinguishes_attempts_and_active_locks(self):
         (self.root / "proc").mkdir()
@@ -632,6 +646,14 @@ wpa_supplicant() { record wpa_supplicant "$@"; }
 
 
 class ScriptTest(unittest.TestCase):
+    def test_standalone_failed_sleep_leaves_rest_after_rollback(self):
+        patch = (SCRIPTS.parent / "patches/cobalt-vision5.patch").read_text(encoding="utf-8")
+        rest = patch.split('match sleep_control("sleep") {', 1)[1].split("} else if !picture_up", 1)[0]
+        failed = rest.split("SleepControl::Failed => {", 1)[1]
+        self.assertIn('if sleep_control("wake") == SleepControl::PowerOff {', failed)
+        self.assertLess(failed.index("return Rested::PowerOff;"),
+                        failed.index("return Rested::Woke(Duration::ZERO);"))
+
     def test_only_the_book_partition_ever_gets_a_block_device(self):
         nodes = []
         for path in (SCRIPTS.parent / "initramfs").iterdir():

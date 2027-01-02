@@ -57,10 +57,11 @@ fastboot boot vision5-ramtest.img
 - `make-ram-image.py` refuses any stock image but the known 16.2.0 one unless
   you pass `--allow-unknown-stock`. It also refuses a damaged initramfs, one
   with a block device in it and images over 128 MiB.
-- **Use the new image builder for both boot modes.** In the output image it
-  limits the 16.2.0 kernel's USB resume wake lock to 500 ms. Replacing just
-  the system archive leaves the original sleep blocker in place. The stock
-  input file and any unknown kernel stay unchanged.
+- **Use the updated image builder for either boot mode.** It limits the
+  16.2.0 kernel's USB resume wake lock to 500 ms and prevents stale USB
+  state from blocking suspend after unplugging. Replacing the system archive
+  alone leaves the kernel unchanged. The stock input file and any unknown
+  kernel stay unchanged.
 - `--wifi-module` takes `/system/wifi/8189fs.ko` from the stock 16.2.0 system.
   Without it there is no Wi-Fi. Never publish an image that contains it.
 - `--adbd-from` takes a boot image whose `adbd` keeps root. Without it the
@@ -201,7 +202,8 @@ save deadline cancels sleep. Finish USB transfers first. The helper closes
 MTP and ADB, disables USB, stops Wi-Fi, syncs storage, disables touch wake
 where supported and selects Netronix extended suspend before releasing
 the RAM test wake lock. Press Power or open the cover to resume. USB
-services restart and Wi-Fi reconnects in the background.
+services restart and Wi-Fi reconnects in the background. If the sleep helper
+fails or times out, the reader requests wake and repaints the application.
 
 With a working RTC alarm, the reader powers off after 48 hours asleep.
 Power or cover wake before the deadline cancels the alarm. To change the

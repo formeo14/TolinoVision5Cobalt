@@ -137,6 +137,25 @@ then changes `android_resume` to use the same 500 ms timeout. The awake
 stops MTP first because `adb_release` can remove the whole configuration.
 `mtp_read` waits interruptibly at 0x2df864 while offline. The daemon uses
 the supported 16 KiB request size and waits a second after failed sessions.
+
+The same disconnect can leave the controller's saved USB state stale.
+`try_wake_up_udc` tests OTGSC.BSV (0x800) at 0x2db890. On loss of VBUS
+it clears the software VBUS flag, drops the pull-up, queues disconnect
+work and returns zero. The IRQ handler exits at 0x2dba4c before it can
+save state 8 (SUSPENDED) at 0x2dbb24. The worker sets the stopped bit
+at 0x2db14c and enters PHY low power without resetting usb_state.
+Neither disabling the Android configuration nor closing ADB unregisters
+the driver. Enabling the configuration can call `fsl_vbus_session(1)`
+at 0x2e8bf4 even with no cable, so the software flag alone is unreliable.
+
+`fsl_udc_suspend` reads usb_state at UDC + 0x1a0 (0x2d8de8) and returns
+-EBUSY for states 3 through 7 in device mode, before checking the suspend
+counter at UDC + 0x170. This kernel requires an OTG transceiver and sets
+the is_otg bit at 0x573304. The builder replaces two instructions at
+0x2d8e14 to test BSV after the OTG role test and load the UDC through
+the existing base in r4. A live session keeps the stock busy check.
+With VBUS absent the driver continues through normal PM at 0x2d8e20.
+
 The suspend notifier at 0x282938 reports an attempt number and elapsed
 time. The suspend worker separately logs the return value from `pm_suspend`.
 
